@@ -1,6 +1,6 @@
 use super::gc_work::CompressorWorkContext;
 use super::gc_work::{AfterCompact, ForwardingProcessEdges, GenerateWork, MarkingProcessEdges};
-use super::process_edges::PlanRemember;
+use super::process_edges::{report_and_reset_forward_ref_stats, PlanRemember};
 use crate::plan::compressor::mutator::ALLOCATOR_MAPPING;
 use crate::plan::global::CreateGeneralPlanArgs;
 use crate::plan::global::CreateSpecificPlanArgs;
@@ -76,6 +76,7 @@ impl<VM: VMBinding> Plan for Compressor<VM> {
 
     fn end_of_gc(&mut self, tls: VMWorkerThread) {
         self.common.end_of_gc(tls);
+        report_and_reset_forward_ref_stats();
     }
 
     fn get_allocator_mapping(&self) -> &'static EnumMap<AllocationSemantics, AllocatorSelector> {

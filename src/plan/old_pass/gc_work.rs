@@ -17,6 +17,10 @@ impl<VM: VMBinding> RemsetCondition<OldPass<VM>, VM> for OldPassCondition<VM> {
     fn relevant(plan: &OldPass<VM>, source: VM::VMSlot, target: ObjectReference) -> bool {
         !plan.op_space.address_in_space(source.as_address()) && plan.op_space.in_space(target)
     }
+
+    fn in_gc_space(plan: &OldPass<VM>, source: VM::VMSlot, target: ObjectReference) -> bool {
+        plan.op_space.address_in_space(source.as_address()) && plan.op_space.in_space(target)
+    }
 }
 
 pub type MarkingProcessEdges<VM> =

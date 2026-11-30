@@ -55,6 +55,11 @@ impl<VM: VMBinding> RemsetCondition<Compressor<VM>, VM> for CompressorCondition<
         !plan.compressor_space.address_in_space(source.as_address())
             && plan.compressor_space.in_space(target)
     }
+
+    fn in_gc_space(plan: &Compressor<VM>, source: VM::VMSlot, target: ObjectReference) -> bool {
+        plan.compressor_space.address_in_space(source.as_address())
+            && plan.compressor_space.in_space(target)
+    }
 }
 
 pub type MarkingProcessEdges<VM> =

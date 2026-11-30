@@ -18,6 +18,11 @@ impl<VM: VMBinding> RemsetCondition<IBMMC<VM>, VM> for IBMMCCondition<VM> {
         !plan.ibm_mc_space.address_in_space(source.as_address())
             && plan.ibm_mc_space.in_space(target)
     }
+
+    fn in_gc_space(plan: &IBMMC<VM>, source: VM::VMSlot, target: ObjectReference) -> bool {
+        plan.ibm_mc_space.address_in_space(source.as_address())
+            && plan.ibm_mc_space.in_space(target)
+    }
 }
 
 /// Marking trace

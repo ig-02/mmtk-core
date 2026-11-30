@@ -125,6 +125,10 @@ test_private = []
 # Do not modify the following line - ci-common.sh matches it
 # -- Non mutually exclusive features --
 
+# Measure and print the ratio of forward references (source and target both in the GC-target space)
+# at the end of each GC. Disabled by default; when off, no measurement code is compiled in.
+forward_ref_stats = []
+
 # spaces with different semantics
 
 # A VM-allocated/managed space. A binding could use this for their boot image, metadata space, etc.

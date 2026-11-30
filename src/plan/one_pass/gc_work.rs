@@ -36,6 +36,10 @@ impl<VM: VMBinding> RemsetCondition<OnePass<VM>, VM> for OnePassCondition<VM> {
     fn relevant(plan: &OnePass<VM>, source: VM::VMSlot, target: ObjectReference) -> bool {
         !plan.op_space.address_in_space(source.as_address()) && plan.op_space.in_space(target)
     }
+
+    fn in_gc_space(plan: &OnePass<VM>, source: VM::VMSlot, target: ObjectReference) -> bool {
+        plan.op_space.address_in_space(source.as_address()) && plan.op_space.in_space(target)
+    }
 }
 
 pub type MarkingProcessEdges<VM> =

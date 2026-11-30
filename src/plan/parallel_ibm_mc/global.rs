@@ -1,7 +1,7 @@
 use super::gc_work::ParallelIBMMCWorkContext;
 use super::gc_work::{ForwardingProcessEdges, MarkingProcessEdges};
 use crate::plan::compressor::gc_work::GenerateWork;
-use crate::plan::compressor::process_edges::PlanRemember;
+use crate::plan::compressor::process_edges::{report_and_reset_forward_ref_stats, PlanRemember};
 use crate::plan::global::CreateGeneralPlanArgs;
 use crate::plan::global::CreateSpecificPlanArgs;
 use crate::plan::global::{BasePlan, CommonPlan};
@@ -77,6 +77,7 @@ impl<VM: VMBinding> Plan for ParallelIBMMC<VM> {
 
     fn end_of_gc(&mut self, tls: VMWorkerThread) {
         self.common.end_of_gc(tls);
+        report_and_reset_forward_ref_stats();
     }
 
     fn get_allocator_mapping(&self) -> &'static EnumMap<AllocationSemantics, AllocatorSelector> {

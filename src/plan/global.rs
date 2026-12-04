@@ -72,6 +72,9 @@ pub fn create_mutator<VM: VMBinding>(
         PlanSelector::ParallelIBMMC => {
             crate::plan::parallel_ibm_mc::mutator::create_parallel_ibmmc_mutator(tls, mmtk)
         }
+        PlanSelector::Threaded => {
+            crate::plan::threaded::mutator::create_threaded_mutator(tls, mmtk)
+        }
     })
 }
 
@@ -124,6 +127,9 @@ pub fn create_plan<VM: VMBinding>(
         PlanSelector::ParallelIBMMC => {
             Box::new(crate::plan::parallel_ibm_mc::ParallelIBMMC::new(args))
                 as Box<dyn Plan<VM = VM>>
+        }
+        PlanSelector::Threaded => {
+            Box::new(crate::plan::threaded::Threaded::new(args)) as Box<dyn Plan<VM = VM>>
         }
     };
 

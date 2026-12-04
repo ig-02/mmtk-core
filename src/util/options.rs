@@ -60,6 +60,8 @@ pub enum PlanSelector {
     /// A parallel mark-compact collector implementing the IBM MC algorithm
     /// (Abuaiadh et al., OOPSLA '04).
     ParallelIBMMC,
+    /// A mark-compact collector that implements Jonkers' two-pass threaded compaction.
+    Threaded,
     /// An Immix collector that uses a sticky mark bit to allow generational behaviors without a copying nursery.
     StickyImmix,
     /// Concurrent non-moving immix using SATB

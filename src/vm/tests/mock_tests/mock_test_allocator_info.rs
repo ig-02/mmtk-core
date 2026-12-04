@@ -31,6 +31,9 @@ pub fn test_allocator_info() {
                 | PlanSelector::Compressor
                 | PlanSelector::IBMMC
                 | PlanSelector::ParallelIBMMC
+                | PlanSelector::OnePass
+                | PlanSelector::OldPass
+                | PlanSelector::Threaded
                 | PlanSelector::ConcurrentImmix
                 | PlanSelector::StickyImmix => {
                     // These plans all use bump pointer allocator.

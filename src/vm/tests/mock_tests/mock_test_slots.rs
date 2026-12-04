@@ -92,6 +92,10 @@ mod compressed_oop {
             let compressed = (expanded >> 3) as u32;
             unsafe { (*self.slot_addr).store(compressed, atomic::Ordering::Relaxed) }
         }
+
+        fn as_address(&self) -> Address {
+            Address::from_mut_ptr(self.slot_addr)
+        }
     }
 
     // Two 35-bit addresses aligned to 8 bytes (3 zeros in the lowest bits).
@@ -185,6 +189,10 @@ mod offset_slot {
             let middle = begin + self.offset;
             unsafe { (*self.slot_addr).store(middle, atomic::Ordering::Relaxed) }
         }
+
+        fn as_address(&self) -> Address {
+            self.slot_address()
+        }
     }
 
     pub const OFFSET: usize = 48;
@@ -267,6 +275,10 @@ mod tagged_slot {
             let new_untagged = object.to_raw_address().as_usize();
             let new_tagged = new_untagged | (old_tagged & Self::TAG_BITS_MASK);
             unsafe { (*self.slot_addr).store(new_tagged, atomic::Ordering::Relaxed) }
+        }
+
+        fn as_address(&self) -> Address {
+            Address::from_mut_ptr(self.slot_addr)
         }
     }
 
@@ -378,6 +390,16 @@ mod mixed {
                 DummyVMSlot::Compressed(e) => e.store(object),
                 DummyVMSlot::Offset(e) => e.store(object),
                 DummyVMSlot::Tagged(e) => e.store(object),
+            }
+        }
+
+        fn as_address(&self) -> Address {
+            match self {
+                DummyVMSlot::Simple(e) => e.as_address(),
+                #[cfg(target_pointer_width = "64")]
+                DummyVMSlot::Compressed(e) => e.as_address(),
+                DummyVMSlot::Offset(e) => e.as_address(),
+                DummyVMSlot::Tagged(e) => e.as_address(),
             }
         }
     }

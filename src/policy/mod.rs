@@ -33,5 +33,6 @@ pub mod markcompactspace;
 pub mod marksweepspace;
 pub mod old_pass;
 pub mod one_pass;
+pub mod threaded;
 #[cfg(feature = "vm_space")]
 pub mod vmspace;

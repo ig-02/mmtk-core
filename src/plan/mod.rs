@@ -56,6 +56,7 @@ mod one_pass;
 mod pageprotect;
 mod parallel_ibm_mc;
 mod semispace;
+mod threaded;
 
 pub(crate) use generational::global::is_nursery_gc;
 pub(crate) use generational::global::GenerationalPlan;
@@ -74,3 +75,4 @@ pub use pageprotect::PP_CONSTRAINTS;
 pub use parallel_ibm_mc::PARALLEL_IBM_MC_CONSTRAINTS;
 pub use semispace::SS_CONSTRAINTS;
 pub use sticky::immix::STICKY_IMMIX_CONSTRAINTS;
+pub use threaded::THREADED_CONSTRAINTS;

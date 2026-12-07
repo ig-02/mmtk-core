@@ -196,7 +196,38 @@ impl Stats {
         print!("Total time: ");
         self.total_time.lock().unwrap().print_total(None);
         println!(" ms");
+        self.print_pause_stats();
         println!("------------------------------ End MMTk Statistics -----------------------------")
+    }
+
+    fn print_pause_stats(&self) {
+        let pauses_ns = self.total_time.lock().unwrap().get_phase_values(false);
+        if pauses_ns.is_empty() {
+            println!("GC pause summary (ms): count=0");
+            return;
+        }
+
+        let pauses_ms: Vec<f64> = pauses_ns.iter().map(|&ns| ns as f64 / 1e6).collect();
+        let mut sorted = pauses_ms.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+
+        let min = sorted[0];
+        let max = sorted[sorted.len() - 1];
+        let p50 = percentile(&sorted, 50.0);
+        let p95 = percentile(&sorted, 95.0);
+        let p99 = percentile(&sorted, 99.0);
+
+        println!(
+            "GC pause summary (ms): count={}, min={:.3}, p50={:.3}, p95={:.3}, p99={:.3}, max={:.3}",
+            pauses_ms.len(),
+            min,
+            p50,
+            p95,
+            p99,
+            max
+        );
+        let formatted: Vec<String> = pauses_ms.iter().map(|ms| format!("{:.3}", ms)).collect();
+        println!("GC pauses (ms): {}", formatted.join(", "));
     }
 
     pub fn print_column_names(&self, scheduler_stat: &HashMap<String, String>) {
@@ -250,5 +281,71 @@ impl Stats {
 
     pub fn get_gathering_stats(&self) -> bool {
         self.shared.get_gathering_stats()
+    }
+}
+
+/// Compute a linearly interpolated percentile from a non-empty ascending slice.
+fn percentile(sorted: &[f64], pct: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let pos = (pct / 100.0) * (sorted.len() - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn test_per_gc_pauses_empty_when_no_gc() {
+        let options = Options::default();
+        let stats = Stats::new(&options);
+        stats.start_all();
+        stats.stop_all_counters();
+
+        let pauses = stats.total_time.lock().unwrap().get_phase_values(false);
+        assert!(pauses.is_empty());
+        let other = stats.total_time.lock().unwrap().get_phase_values(true);
+        assert_eq!(other.len(), 1);
+    }
+
+    #[test]
+    fn test_per_gc_pauses_match_total_stw_time() {
+        let options = Options::default();
+        let stats = Stats::new(&options);
+        stats.start_all();
+
+        for _ in 0..3 {
+            stats.start_gc();
+            thread::sleep(Duration::from_millis(1));
+            stats.end_gc();
+        }
+        stats.stop_all_counters();
+
+        let timer = stats.total_time.lock().unwrap();
+        let pauses = timer.get_phase_values(false);
+        assert_eq!(pauses.len(), 3);
+        let sum: u64 = pauses.iter().sum();
+        assert_eq!(sum, timer.get_total(Some(false)));
+    }
+
+    #[test]
+    fn test_percentile_calculation() {
+        assert_eq!(percentile(&[], 50.0), 0.0);
+        assert_eq!(percentile(&[4.2], 95.0), 4.2);
+
+        let data = [1.0, 2.0, 3.0, 4.0, 5.0];
+        assert!((percentile(&data, 0.0) - 1.0).abs() < 1e-9);
+        assert!((percentile(&data, 50.0) - 3.0).abs() < 1e-9);
+        assert!((percentile(&data, 95.0) - 4.8).abs() < 1e-9);
+        assert!((percentile(&data, 100.0) - 5.0).abs() < 1e-9);
     }
 }

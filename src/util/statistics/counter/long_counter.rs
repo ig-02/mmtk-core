@@ -153,6 +153,21 @@ impl<T: Diffable> LongCounter<T> {
     fn print_value(&self, val: u64) {
         T::print_diff(val);
     }
+
+    /// Return the recorded per-phase values.
+    ///
+    /// If `other` is `true`, returns mutator (`other`) phase values (even indices);
+    /// if `false`, returns stop-the-world (`stw`) phase values (odd indices).
+    pub fn get_phase_values(&self, other: bool) -> Vec<u64> {
+        let mut values = Vec::new();
+        let limit = self.count.len().min(self.stats.get_phase() + 1);
+        let mut p = !other as usize;
+        while p < limit {
+            values.push(self.count[p]);
+            p += 2;
+        }
+        values
+    }
 }
 
 pub type Timer = LongCounter<MonotoneNanoTime>;

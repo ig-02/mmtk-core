@@ -187,15 +187,41 @@ impl<VM: VMBinding> crate::policy::gc_work::PolicyTraceObject<VM> for OldPassSpa
     }
 }
 
+#[cfg(feature = "oldpass_distances")]
+const NUM_DIST_BUCKETS: usize = 33;
+
+#[cfg(feature = "oldpass_distances")]
+#[inline]
+fn dist_bucket(dist_bytes: usize) -> usize {
+    let b = if dist_bytes == 0 {
+        0
+    } else {
+        dist_bytes.ilog2() as usize
+    };
+    b.min(NUM_DIST_BUCKETS - 1)
+}
+
 pub struct Counters {
     threaded: Arc<Mutex<EventCounter>>,
     seen: Arc<Mutex<EventCounter>>,
+    #[cfg(feature = "oldpass_distances")]
+    addr_dist: Vec<Arc<Mutex<EventCounter>>>,
+    #[cfg(feature = "oldpass_distances")]
+    live_dist: Vec<Arc<Mutex<EventCounter>>>,
 }
 impl Counters {
     pub fn new(stats: &Stats) -> Self {
         Self {
             threaded: stats.new_event_counter("threaded", true, true),
             seen: stats.new_event_counter("seen", true, true),
+            #[cfg(feature = "oldpass_distances")]
+            addr_dist: (0..NUM_DIST_BUCKETS)
+                .map(|v| stats.new_event_counter(&format!("addr_dist.{v}"), true, true))
+                .collect(),
+            #[cfg(feature = "oldpass_distances")]
+            live_dist: (0..NUM_DIST_BUCKETS)
+                .map(|v| stats.new_event_counter(&format!("live_dist.{v}"), true, true))
+                .collect(),
         }
     }
 }
@@ -367,6 +393,10 @@ impl<VM: VMBinding> OldPassSpace<VM> {
         }
         let mut seen: u64 = 0;
         let mut threaded: u64 = 0;
+        #[cfg(feature = "oldpass_distances")]
+        let mut local_addr_dist = [0u64; NUM_DIST_BUCKETS];
+        #[cfg(feature = "oldpass_distances")]
+        let mut local_live_dist = [0u64; NUM_DIST_BUCKETS];
         let thread_references = &mut |object: ObjectReference, old: ObjectReference| {
             if VM::VMScanning::support_slot_enqueuing(worker.tls, object) {
                 VM::VMScanning::scan_object(worker.tls, object, &mut |s: VM::VMSlot| {
@@ -375,6 +405,14 @@ impl<VM: VMBinding> OldPassSpace<VM> {
                             seen += 1;
                             if forwarding::block_number(o) > forwarding::block_number(old) {
                                 threaded += 1;
+                                #[cfg(feature = "oldpass_distances")]
+                                {
+                                    let dist = o
+                                        .to_raw_address()
+                                        .as_usize()
+                                        .saturating_sub(old.to_raw_address().as_usize());
+                                    local_addr_dist[dist_bucket(dist)] += 1;
+                                }
                                 trace!("threading {o}");
                                 VM::VMObjectModel::push_threading_list(o, s);
                             } else {
@@ -399,6 +437,14 @@ impl<VM: VMBinding> OldPassSpace<VM> {
                 );
                 // Fix threading list
                 VM::VMObjectModel::walk_threading_list(obj, &mut |slot| {
+                    #[cfg(feature = "oldpass_distances")]
+                    {
+                        let dist = new_object
+                            .to_raw_address()
+                            .as_usize()
+                            .saturating_sub(slot.as_address().as_usize());
+                        local_live_dist[dist_bucket(dist)] += 1;
+                    }
                     slot.store(new_object);
                 });
                 VM::VMObjectModel::reset_threading_list(obj);
@@ -422,6 +468,19 @@ impl<VM: VMBinding> OldPassSpace<VM> {
         debug!("Compact end: to = {}", to);
         counters.threaded.clone().lock().unwrap().inc_by(threaded);
         counters.seen.clone().lock().unwrap().inc_by(seen);
+        #[cfg(feature = "oldpass_distances")]
+        {
+            for (local, global) in local_addr_dist.iter().zip(counters.addr_dist.iter()) {
+                if *local > 0 {
+                    global.lock().unwrap().inc_by(*local);
+                }
+            }
+            for (local, global) in local_live_dist.iter().zip(counters.live_dist.iter()) {
+                if *local > 0 {
+                    global.lock().unwrap().inc_by(*local);
+                }
+            }
+        }
         // Reset the bump pointer
         self.pr.reset_cursor(to);
     }

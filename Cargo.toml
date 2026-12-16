@@ -217,6 +217,9 @@ compressor_region_selection = []
 # Measure pointer distances in OnePass.
 onepass_distances = []
 
+# Measure forward-reference address and live-byte distances in OldPass.
+oldpass_distances = []
+
 # To collect statistics for each GC work packet. Enabling this may introduce a small overhead (several percentage slowdown on benchmark time).
 work_packet_stats = []
 

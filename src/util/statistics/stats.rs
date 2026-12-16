@@ -6,6 +6,8 @@ use crate::vm::VMBinding;
 
 #[cfg(feature = "perf_counter")]
 use pfm::Perfmon;
+#[cfg(feature = "oldpass_threading_stats")]
+use crate::policy::old_pass::threading_stats::GcPerfDiffable;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -50,6 +52,10 @@ pub struct Stats {
     // Initialization of libpfm4 is required before we can use `PerfEvent` types
     #[cfg(feature = "perf_counter")]
     perfmon: Perfmon,
+    #[cfg(feature = "oldpass_threading_stats")]
+    gc_instructions: Arc<Mutex<LongCounter<GcPerfDiffable>>>,
+    #[cfg(feature = "oldpass_threading_stats")]
+    gc_cycles: Arc<Mutex<LongCounter<GcPerfDiffable>>>,
     pub shared: Arc<SharedStats>,
     counters: Mutex<Vec<Arc<Mutex<dyn Counter + Send>>>>,
 }
@@ -91,11 +97,35 @@ impl Stats {
                 PerfEventDiffable::new(&e.0, *options.perf_exclude_kernel),
             ))));
         }
+        #[cfg(feature = "oldpass_threading_stats")]
+        let gc_instructions = Arc::new(Mutex::new(LongCounter::new(
+            "gc_instructions".to_string(),
+            shared.clone(),
+            true,
+            false,
+            GcPerfDiffable::new_instructions(),
+        )));
+        #[cfg(feature = "oldpass_threading_stats")]
+        counters.push(gc_instructions.clone());
+        #[cfg(feature = "oldpass_threading_stats")]
+        let gc_cycles = Arc::new(Mutex::new(LongCounter::new(
+            "gc_cycles".to_string(),
+            shared.clone(),
+            true,
+            false,
+            GcPerfDiffable::new_cycles(),
+        )));
+        #[cfg(feature = "oldpass_threading_stats")]
+        counters.push(gc_cycles.clone());
         Stats {
             gc_count: AtomicUsize::new(0),
             total_time: t,
             #[cfg(feature = "perf_counter")]
             perfmon,
+            #[cfg(feature = "oldpass_threading_stats")]
+            gc_instructions,
+            #[cfg(feature = "oldpass_threading_stats")]
+            gc_cycles,
             shared,
             counters: Mutex::new(counters),
         }
@@ -197,6 +227,15 @@ impl Stats {
         self.total_time.lock().unwrap().print_total(None);
         println!(" ms");
         self.print_pause_stats();
+        #[cfg(feature = "oldpass_threading_stats")]
+        if let Some(old_pass) = mmtk.get_plan().downcast_ref::<crate::plan::OldPass<VM>>() {
+            old_pass.counters.threading_stats.report_summary(
+                self.get_phase() / 2,
+                self.total_time.lock().unwrap().get_total(Some(false)),
+                self.gc_instructions.lock().unwrap().get_total(Some(false)),
+                self.gc_cycles.lock().unwrap().get_total(Some(false)),
+            );
+        }
         println!("------------------------------ End MMTk Statistics -----------------------------")
     }
 

@@ -68,6 +68,7 @@ pub fn create_mutator<VM: VMBinding>(
         }
         PlanSelector::OnePass => crate::plan::one_pass::mutator::create_onepass_mutator(tls, mmtk),
         PlanSelector::OldPass => crate::plan::old_pass::mutator::create_oldpass_mutator(tls, mmtk),
+        PlanSelector::NewPass => crate::plan::new_pass::mutator::create_newpass_mutator(tls, mmtk),
         PlanSelector::IBMMC => crate::plan::ibm_mc::mutator::create_ibmmc_mutator(tls, mmtk),
         PlanSelector::ParallelIBMMC => {
             crate::plan::parallel_ibm_mc::mutator::create_parallel_ibmmc_mutator(tls, mmtk)
@@ -120,6 +121,9 @@ pub fn create_plan<VM: VMBinding>(
         }
         PlanSelector::OldPass => {
             Box::new(crate::plan::old_pass::OldPass::new(args)) as Box<dyn Plan<VM = VM>>
+        }
+        PlanSelector::NewPass => {
+            Box::new(crate::plan::new_pass::NewPass::new(args)) as Box<dyn Plan<VM = VM>>
         }
         PlanSelector::IBMMC => {
             Box::new(crate::plan::ibm_mc::IBMMC::new(args)) as Box<dyn Plan<VM = VM>>

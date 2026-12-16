@@ -50,6 +50,7 @@ mod ibm_mc;
 mod immix;
 mod markcompact;
 mod marksweep;
+mod new_pass;
 mod nogc;
 mod old_pass;
 mod one_pass;
@@ -60,6 +61,8 @@ mod threaded;
 
 pub(crate) use generational::global::is_nursery_gc;
 pub(crate) use generational::global::GenerationalPlan;
+#[cfg(feature = "oldpass_threading_stats")]
+pub(crate) use old_pass::OldPass;
 
 // Expose plan constraints as public. Though a binding can get them from plan.constraints(),
 // it is possible for performance reasons that they want the constraints as constants.
@@ -70,6 +73,7 @@ pub use ibm_mc::IBM_MC_CONSTRAINTS;
 pub use immix::IMMIX_CONSTRAINTS;
 pub use markcompact::MARKCOMPACT_CONSTRAINTS;
 pub use marksweep::MS_CONSTRAINTS;
+pub use new_pass::NEW_PASS_CONSTRAINTS;
 pub use nogc::NOGC_CONSTRAINTS;
 pub use pageprotect::PP_CONSTRAINTS;
 pub use parallel_ibm_mc::PARALLEL_IBM_MC_CONSTRAINTS;

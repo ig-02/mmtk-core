@@ -54,6 +54,9 @@ pub enum PlanSelector {
     /// A mark-compact collector that does compaction in one heap traversal,
     /// blending Compressor-style bitmaps and threading compaction (but less parallel).
     OldPass,
+    /// A single-threaded one-pass mark-compact collector blending IBM MC's
+    /// first-word mark bitmap, offset vector, and alloc bitmap with pointer threading.
+    NewPass,
     /// A single-threaded mark-compact collector implementing the IBM MC algorithm
     /// (Abuaiadh et al., OOPSLA '04).
     IBMMC,

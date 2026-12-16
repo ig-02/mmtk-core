@@ -79,6 +79,10 @@ impl<VM: VMBinding> Plan for OldPass<VM> {
     fn end_of_gc(&mut self, tls: VMWorkerThread) {
         self.common.end_of_gc(tls);
         report_and_reset_forward_ref_stats();
+        #[cfg(feature = "oldpass_threading_stats")]
+        if crate::policy::old_pass::threading_stats::per_gc_enabled() {
+            self.counters.threading_stats.report_per_gc();
+        }
     }
 
     fn get_allocator_mapping(&self) -> &'static EnumMap<AllocationSemantics, AllocatorSelector> {

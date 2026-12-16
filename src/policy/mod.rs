@@ -31,6 +31,7 @@ pub mod largeobjectspace;
 pub mod lockfreeimmortalspace;
 pub mod markcompactspace;
 pub mod marksweepspace;
+pub mod new_pass;
 pub mod old_pass;
 pub mod one_pass;
 pub mod threaded;

@@ -33,6 +33,7 @@ pub fn test_allocator_info() {
                 | PlanSelector::ParallelIBMMC
                 | PlanSelector::OnePass
                 | PlanSelector::OldPass
+                | PlanSelector::NewPass
                 | PlanSelector::Threaded
                 | PlanSelector::ConcurrentImmix
                 | PlanSelector::StickyImmix => {

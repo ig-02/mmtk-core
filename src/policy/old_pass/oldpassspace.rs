@@ -208,6 +208,8 @@ pub struct Counters {
     addr_dist: Vec<Arc<Mutex<EventCounter>>>,
     #[cfg(feature = "oldpass_distances")]
     live_dist: Vec<Arc<Mutex<EventCounter>>>,
+    #[cfg(feature = "oldpass_threading_stats")]
+    pub threading_stats: super::threading_stats::ThreadingStatsCounters,
 }
 impl Counters {
     pub fn new(stats: &Stats) -> Self {
@@ -222,6 +224,10 @@ impl Counters {
             live_dist: (0..NUM_DIST_BUCKETS)
                 .map(|v| stats.new_event_counter(&format!("live_dist.{v}"), true, true))
                 .collect(),
+            #[cfg(feature = "oldpass_threading_stats")]
+            threading_stats: super::threading_stats::ThreadingStatsCounters::new(
+                stats.shared.clone(),
+            ),
         }
     }
 }
@@ -374,6 +380,40 @@ impl<VM: VMBinding> OldPassSpace<VM> {
     }
 
     pub fn compact<const CAN_CLMUL: bool>(&self, worker: &mut GCWorker<VM>, counters: &Counters) {
+        #[cfg(feature = "oldpass_threading_stats")]
+        let (probe, calibration) = super::threading_stats::acquire_probe_handle();
+        #[cfg(feature = "oldpass_threading_stats")]
+        let gathering_stats = counters.threading_stats.is_gathering_stats();
+        #[cfg(feature = "oldpass_threading_stats")]
+        let measure_threading = gathering_stats || super::threading_stats::per_gc_enabled();
+        #[cfg(feature = "oldpass_threading_stats")]
+        let sample_stride = super::threading_stats::sample_stride();
+        #[cfg(feature = "oldpass_threading_stats")]
+        let compact_start_instant = std::time::Instant::now();
+        #[cfg(feature = "oldpass_threading_stats")]
+        let compact_start_hw = if measure_threading {
+            probe.read_hw()
+        } else {
+            Default::default()
+        };
+        #[cfg(feature = "oldpass_threading_stats")]
+        let (
+            mut push_calls,
+            mut push_samples,
+            mut push_tsc,
+            mut push_insn,
+            mut push_cyc,
+            mut push_countdown,
+            mut walk_calls,
+            mut walk_non_empty,
+            mut walk_samples,
+            mut walk_tsc,
+            mut walk_insn,
+            mut walk_cyc,
+            mut walk_countdown,
+        ) = (
+            0u64, 0u64, 0u64, 0u64, 0u64, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 1u64,
+        );
         #[cfg(feature = "vo_bit")]
         {
             let start = self.forwarding.first_address;
@@ -414,7 +454,29 @@ impl<VM: VMBinding> OldPassSpace<VM> {
                                     local_addr_dist[dist_bucket(dist)] += 1;
                                 }
                                 trace!("threading {o}");
+                                #[cfg(not(feature = "oldpass_threading_stats"))]
                                 VM::VMObjectModel::push_threading_list(o, s);
+                                #[cfg(feature = "oldpass_threading_stats")]
+                                {
+                                    if measure_threading {
+                                        push_calls += 1;
+                                        push_countdown -= 1;
+                                        if push_countdown == 0 {
+                                            push_countdown = sample_stride;
+                                            let hw0 = probe.read_hw();
+                                            VM::VMObjectModel::push_threading_list(o, s);
+                                            let hw1 = probe.read_hw();
+                                            push_samples += 1;
+                                            push_tsc += hw1.tsc.saturating_sub(hw0.tsc);
+                                            push_insn += hw1.insn.saturating_sub(hw0.insn);
+                                            push_cyc += hw1.cyc.saturating_sub(hw0.cyc);
+                                        } else {
+                                            VM::VMObjectModel::push_threading_list(o, s);
+                                        }
+                                    } else {
+                                        VM::VMObjectModel::push_threading_list(o, s);
+                                    }
+                                }
                             } else {
                                 trace!("forwarding {o} to {}", self.forward::<CAN_CLMUL>(o, true));
                                 s.store(self.forward::<CAN_CLMUL>(o, true));
@@ -436,18 +498,81 @@ impl<VM: VMBinding> OldPassSpace<VM> {
                     new_object.to_raw_address()
                 );
                 // Fix threading list
-                VM::VMObjectModel::walk_threading_list(obj, &mut |slot| {
-                    #[cfg(feature = "oldpass_distances")]
-                    {
-                        let dist = new_object
-                            .to_raw_address()
-                            .as_usize()
-                            .saturating_sub(slot.as_address().as_usize());
-                        local_live_dist[dist_bucket(dist)] += 1;
+                #[cfg(not(feature = "oldpass_threading_stats"))]
+                {
+                    VM::VMObjectModel::walk_threading_list(obj, &mut |slot| {
+                        #[cfg(feature = "oldpass_distances")]
+                        {
+                            let dist = new_object
+                                .to_raw_address()
+                                .as_usize()
+                                .saturating_sub(slot.as_address().as_usize());
+                            local_live_dist[dist_bucket(dist)] += 1;
+                        }
+                        slot.store(new_object);
+                    });
+                    VM::VMObjectModel::reset_threading_list(obj);
+                }
+                #[cfg(feature = "oldpass_threading_stats")]
+                {
+                    if measure_threading {
+                        walk_calls += 1;
+                        walk_countdown -= 1;
+                        let mut had_threaded = false;
+                        if walk_countdown == 0 {
+                            walk_countdown = sample_stride;
+                            let hw0 = probe.read_hw();
+                            VM::VMObjectModel::walk_threading_list(obj, &mut |slot| {
+                                had_threaded = true;
+                                #[cfg(feature = "oldpass_distances")]
+                                {
+                                    let dist = new_object
+                                        .to_raw_address()
+                                        .as_usize()
+                                        .saturating_sub(slot.as_address().as_usize());
+                                    local_live_dist[dist_bucket(dist)] += 1;
+                                }
+                                slot.store(new_object);
+                            });
+                            VM::VMObjectModel::reset_threading_list(obj);
+                            let hw1 = probe.read_hw();
+                            walk_samples += 1;
+                            walk_tsc += hw1.tsc.saturating_sub(hw0.tsc);
+                            walk_insn += hw1.insn.saturating_sub(hw0.insn);
+                            walk_cyc += hw1.cyc.saturating_sub(hw0.cyc);
+                        } else {
+                            VM::VMObjectModel::walk_threading_list(obj, &mut |slot| {
+                                had_threaded = true;
+                                #[cfg(feature = "oldpass_distances")]
+                                {
+                                    let dist = new_object
+                                        .to_raw_address()
+                                        .as_usize()
+                                        .saturating_sub(slot.as_address().as_usize());
+                                    local_live_dist[dist_bucket(dist)] += 1;
+                                }
+                                slot.store(new_object);
+                            });
+                            VM::VMObjectModel::reset_threading_list(obj);
+                        }
+                        if had_threaded {
+                            walk_non_empty += 1;
+                        }
+                    } else {
+                        VM::VMObjectModel::walk_threading_list(obj, &mut |slot| {
+                            #[cfg(feature = "oldpass_distances")]
+                            {
+                                let dist = new_object
+                                    .to_raw_address()
+                                    .as_usize()
+                                    .saturating_sub(slot.as_address().as_usize());
+                                local_live_dist[dist_bucket(dist)] += 1;
+                            }
+                            slot.store(new_object);
+                        });
+                        VM::VMObjectModel::reset_threading_list(obj);
                     }
-                    slot.store(new_object);
-                });
-                VM::VMObjectModel::reset_threading_list(obj);
+                }
                 // We set the end bits based on the sizes of objects when they are
                 // marked, and we compute the live data and thus the forwarding
                 // addresses based on those sizes. The forwarding addresses would be
@@ -483,6 +608,47 @@ impl<VM: VMBinding> OldPassSpace<VM> {
         }
         // Reset the bump pointer
         self.pr.reset_cursor(to);
+        #[cfg(feature = "oldpass_threading_stats")]
+        if measure_threading {
+            let compact_end_hw = probe.read_hw();
+            let compact_time_ns = compact_start_instant.elapsed().as_nanos() as u64;
+            let compact_tsc = compact_end_hw.tsc.saturating_sub(compact_start_hw.tsc);
+            let compact_insn = compact_end_hw.insn.saturating_sub(compact_start_hw.insn);
+            let compact_cyc = compact_end_hw.cyc.saturating_sub(compact_start_hw.cyc);
+            let ns_per_tsc = if compact_tsc > 0 {
+                compact_time_ns as f64 / compact_tsc as f64
+            } else {
+                0.0
+            };
+            let push_time_ns = (push_tsc as f64 * ns_per_tsc).round() as u64;
+            let walk_time_ns = (walk_tsc as f64 * ns_per_tsc).round() as u64;
+            counters.threading_stats.record_compact(
+                super::threading_stats::CompactSnapshot {
+                    compact_time_ns,
+                    compact_tsc,
+                    compact_insn,
+                    compact_cyc,
+                    push_calls,
+                    push_samples,
+                    push_tsc,
+                    push_insn,
+                    push_cyc,
+                    push_time_ns,
+                    walk_calls,
+                    walk_non_empty,
+                    walk_samples,
+                    walk_tsc,
+                    walk_insn,
+                    walk_cyc,
+                    walk_time_ns,
+                    rdpmc: probe.is_rdpmc(),
+                    stride: sample_stride,
+                    calibration,
+                    ns_per_tsc,
+                },
+                gathering_stats,
+            );
+        }
     }
 
     fn update_slots<const CAN_CLMUL: bool>(&self, slots: &[VM::VMSlot]) {

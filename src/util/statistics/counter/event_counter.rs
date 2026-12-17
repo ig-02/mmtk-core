@@ -56,6 +56,15 @@ impl EventCounter {
         self.print_value(self.current_count);
     }
 
+    /// Backfill elapsed phases with 0 and start counting when registered mid-measurement.
+    pub(crate) fn backfill_and_start(&mut self, current_phase: usize) {
+        debug_assert!(!self.running);
+        debug_assert!(self.count.is_empty());
+        self.count.resize(current_phase, 0);
+        self.current_count = 0;
+        self.running = true;
+    }
+
     fn print_value(&self, value: u64) {
         print!("{}", value);
     }

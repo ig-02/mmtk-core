@@ -220,6 +220,9 @@ onepass_distances = []
 # Measure forward-reference address and live-byte distances in OldPass.
 oldpass_distances = []
 
+# Measure forward-reference address and live-byte distances in NewPass.
+newpass_distances = []
+
 # Measure time, instructions, and CPU cycles of pointer threading in OldPass.
 oldpass_threading_stats = []
 

@@ -12,12 +12,14 @@ use crate::util::metadata::extract_side_metadata;
 use crate::util::metadata::vo_bit;
 use crate::util::metadata::MetadataSpec;
 use crate::util::object_enum::{self, ObjectEnumerator};
+use crate::util::statistics::counter::EventCounter;
+use crate::util::statistics::stats::Stats;
 use crate::util::{Address, ObjectReference};
 use crate::vm::slot::Slot;
 use crate::MMTK;
 use crate::{vm::*, ObjectQueue};
 use atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub(crate) const TRACE_KIND_MARK: TraceKind = 0;
 pub(crate) const TRACE_KIND_FORWARD: TraceKind = 1;
@@ -30,6 +32,46 @@ pub struct NewPassSpace<VM: VMBinding> {
     pr: MonotonePageResource<VM>,
     forwarding: forwarding::ForwardingMetadata<VM>,
     scheduler: Arc<GCWorkScheduler<VM>>,
+}
+
+#[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+const NUM_DIST_BUCKETS: usize = 33;
+
+#[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+#[inline]
+fn dist_bucket(dist_bytes: usize) -> usize {
+    let b = if dist_bytes == 0 {
+        0
+    } else {
+        dist_bytes.ilog2() as usize
+    };
+    b.min(NUM_DIST_BUCKETS - 1)
+}
+
+pub struct Counters {
+    threaded: Arc<Mutex<EventCounter>>,
+    seen: Arc<Mutex<EventCounter>>,
+    #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+    addr_dist: Vec<Arc<Mutex<EventCounter>>>,
+    #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+    live_dist: Vec<Arc<Mutex<EventCounter>>>,
+}
+
+impl Counters {
+    pub fn new(stats: &Stats) -> Self {
+        Self {
+            threaded: stats.new_event_counter("threaded", true, true),
+            seen: stats.new_event_counter("seen", true, true),
+            #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+            addr_dist: (0..NUM_DIST_BUCKETS)
+                .map(|v| stats.new_event_counter(&format!("addr_dist.{v}"), true, true))
+                .collect(),
+            #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+            live_dist: (0..NUM_DIST_BUCKETS)
+                .map(|v| stats.new_event_counter(&format!("live_dist.{v}"), true, true))
+                .collect(),
+        }
+    }
 }
 
 impl<VM: VMBinding> SFT for NewPassSpace<VM> {
@@ -305,11 +347,14 @@ impl<VM: VMBinding> NewPassSpace<VM> {
         }
     }
 
-    pub fn compact_task(&'static self) -> Box<dyn GCWork<VM>> {
+    pub fn compact_task(
+        &'static self,
+        counters: &'static Counters,
+    ) -> Box<dyn GCWork<VM>> {
         if self.forwarding.supports_bmi2() {
-            Box::new(Compact::<VM, true>::new(self))
+            Box::new(Compact::<VM, true>::new(self, counters))
         } else {
-            Box::new(Compact::<VM, false>::new(self))
+            Box::new(Compact::<VM, false>::new(self, counters))
         }
     }
 
@@ -320,7 +365,7 @@ impl<VM: VMBinding> NewPassSpace<VM> {
     /// 3. Copy `obj` to `new_obj` if `new_obj != obj`, and record `OFFSET_VECTOR` + `ALLOC_SPEC`.
     /// 4. Scan `new_obj`'s slots: thread forward references (`o > old`), directly update
     ///    self-references (`o == old`), and resolve backward references (`o < old`) via `forward()`.
-    pub fn compact<const CAN_BMI2: bool>(&self, worker: &mut GCWorker<VM>) {
+    pub fn compact<const CAN_BMI2: bool>(&self, worker: &mut GCWorker<VM>, counters: &Counters) {
         #[cfg(feature = "vo_bit")]
         {
             let start = self.forwarding.first_address;
@@ -341,6 +386,13 @@ impl<VM: VMBinding> NewPassSpace<VM> {
             }
         }
 
+        let mut seen: u64 = 0;
+        let mut threaded: u64 = 0;
+        #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+        let mut local_addr_dist = [0u64; NUM_DIST_BUCKETS];
+        #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+        let mut local_live_dist = [0u64; NUM_DIST_BUCKETS];
+
         let mut to = self.forwarding.first_address;
         let new_top = self.forwarding.compact(
             &self.pr,
@@ -354,6 +406,14 @@ impl<VM: VMBinding> NewPassSpace<VM> {
                 // Resolve any forward references pointing to `obj` and restore `obj`'s header
                 // before reading its size or copying it.
                 VM::VMObjectModel::walk_threading_list(obj, &mut |slot| {
+                    #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+                    {
+                        let dist = new_obj
+                            .to_raw_address()
+                            .as_usize()
+                            .saturating_sub(slot.as_address().as_usize());
+                        local_live_dist[dist_bucket(dist)] += 1;
+                    }
                     slot.store(new_obj);
                 });
                 VM::VMObjectModel::reset_threading_list(obj);
@@ -382,9 +442,21 @@ impl<VM: VMBinding> NewPassSpace<VM> {
                 VM::VMScanning::scan_object(worker.tls, new_obj, &mut |s: VM::VMSlot| {
                     if let Some(o) = s.load() {
                         if self.in_space(o) {
+                            seen += 1;
                             let o_addr = o.to_raw_address();
                             let old_addr = old.to_raw_address();
                             if o_addr > old_addr {
+                                threaded += 1;
+                                #[cfg(any(
+                                    feature = "newpass_distances",
+                                    feature = "oldpass_distances"
+                                ))]
+                                {
+                                    let dist = o_addr
+                                        .as_usize()
+                                        .saturating_sub(old_addr.as_usize());
+                                    local_addr_dist[dist_bucket(dist)] += 1;
+                                }
                                 trace!("threading {} -> {}", s.as_address(), o);
                                 let ok = VM::VMObjectModel::push_threading_list(o, s);
                                 debug_assert!(
@@ -408,6 +480,21 @@ impl<VM: VMBinding> NewPassSpace<VM> {
         );
 
         debug!("NewPass compact end: to = {}", new_top);
+        counters.threaded.clone().lock().unwrap().inc_by(threaded);
+        counters.seen.clone().lock().unwrap().inc_by(seen);
+        #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+        {
+            for (local, global) in local_addr_dist.iter().zip(counters.addr_dist.iter()) {
+                if *local > 0 {
+                    global.lock().unwrap().inc_by(*local);
+                }
+            }
+            for (local, global) in local_live_dist.iter().zip(counters.live_dist.iter()) {
+                if *local > 0 {
+                    global.lock().unwrap().inc_by(*local);
+                }
+            }
+        }
         self.pr.reset_cursor(new_top);
     }
 
@@ -427,17 +514,22 @@ impl<VM: VMBinding> NewPassSpace<VM> {
 /// One-pass compaction work packet for [`NewPassSpace`].
 pub struct Compact<VM: VMBinding, const CAN_BMI2: bool> {
     new_pass_space: &'static NewPassSpace<VM>,
+    counters: &'static Counters,
 }
 
 impl<VM: VMBinding, const CAN_BMI2: bool> GCWork<VM> for Compact<VM, CAN_BMI2> {
     fn do_work(&mut self, worker: &mut GCWorker<VM>, _mmtk: &'static MMTK<VM>) {
-        self.new_pass_space.compact::<CAN_BMI2>(worker);
+        self.new_pass_space
+            .compact::<CAN_BMI2>(worker, self.counters);
     }
 }
 
 impl<VM: VMBinding, const CAN_BMI2: bool> Compact<VM, CAN_BMI2> {
-    pub fn new(new_pass_space: &'static NewPassSpace<VM>) -> Self {
-        Self { new_pass_space }
+    pub fn new(new_pass_space: &'static NewPassSpace<VM>, counters: &'static Counters) -> Self {
+        Self {
+            new_pass_space,
+            counters,
+        }
     }
 }
 

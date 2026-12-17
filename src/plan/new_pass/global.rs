@@ -8,7 +8,7 @@ use crate::plan::global::{BasePlan, CommonPlan};
 use crate::plan::new_pass::mutator::ALLOCATOR_MAPPING;
 use crate::plan::plan_constraints::MAX_NON_LOS_ALLOC_BYTES_COPYING_PLAN;
 use crate::plan::{AllocationSemantics, Plan, PlanConstraints};
-use crate::policy::new_pass::NewPassSpace;
+use crate::policy::new_pass::{Counters, NewPassSpace};
 use crate::policy::space::Space;
 use crate::scheduler::gc_work::*;
 use crate::scheduler::{GCWorkScheduler, GCWorker, WorkBucketStage};
@@ -33,6 +33,7 @@ pub struct NewPass<VM: VMBinding> {
     pub common: CommonPlan<VM>,
     #[space]
     pub new_pass_space: NewPassSpace<VM>,
+    pub counters: Counters,
     remset: RemSet<VM>,
 }
 
@@ -96,7 +97,7 @@ impl<VM: VMBinding> Plan for NewPass<VM> {
         // Single-pass compaction: move objects, populate offset vector + alloc bitmap,
         // resolve backward references via forward(), and thread forward references.
         scheduler.work_buckets[WorkBucketStage::CalculateForwarding]
-            .add_boxed(self.new_pass_space.compact_task());
+            .add_boxed(self.new_pass_space.compact_task(&self.counters));
 
         // Update remembered external/root slots after compaction has populated forwarding metadata.
         scheduler.work_buckets[WorkBucketStage::SecondRoots].add(GenerateWork::new(|| {
@@ -170,6 +171,7 @@ impl<VM: VMBinding> Plan for NewPass<VM> {
 
 impl<VM: VMBinding> NewPass<VM> {
     pub fn new(args: CreateGeneralPlanArgs<VM>) -> Self {
+        let stats = args.stats;
         let scheduler = args.scheduler.clone();
 
         let mut plan_args = CreateSpecificPlanArgs {
@@ -186,6 +188,7 @@ impl<VM: VMBinding> NewPass<VM> {
                 VMRequest::discontiguous(),
             )),
             common: CommonPlan::new(plan_args),
+            counters: Counters::new(stats),
             remset: RemSet::new(scheduler.num_workers()),
         };
 

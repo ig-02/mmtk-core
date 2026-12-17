@@ -138,12 +138,16 @@ impl Stats {
         merge_phases: bool,
     ) -> Arc<Mutex<EventCounter>> {
         let mut guard = self.counters.lock().unwrap();
-        let counter = Arc::new(Mutex::new(EventCounter::new(
+        let mut event_counter = EventCounter::new(
             name.to_string(),
             self.shared.clone(),
             implicit_start,
             merge_phases,
-        )));
+        );
+        if implicit_start && self.get_gathering_stats() {
+            event_counter.backfill_and_start(self.get_phase());
+        }
+        let counter = Arc::new(Mutex::new(event_counter));
         guard.push(counter.clone());
         counter
     }
@@ -386,5 +390,27 @@ mod tests {
         assert!((percentile(&data, 50.0) - 3.0).abs() < 1e-9);
         assert!((percentile(&data, 95.0) - 4.8).abs() < 1e-9);
         assert!((percentile(&data, 100.0) - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_event_counter_created_during_gathering_stats() {
+        let options = Options::default();
+        let stats = Stats::new(&options);
+        stats.start_all();
+
+        for _ in 0..2 {
+            stats.start_gc();
+            stats.end_gc();
+        }
+
+        let ctr = stats.new_event_counter("size8388608", true, true);
+        ctr.lock().unwrap().inc();
+
+        stats.start_gc();
+        stats.end_gc();
+        ctr.lock().unwrap().inc_by(2);
+
+        stats.stop_all_counters();
+        assert_eq!(ctr.lock().unwrap().get_total(None), 3);
     }
 }

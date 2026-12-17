@@ -216,31 +216,25 @@ impl<VM: VMBinding> ForwardingMetadata<VM> {
         self.calculated.store(false, Ordering::Relaxed);
     }
 
-    /// Run single-pass compaction across `[first_address, pr.cursor())` partitioned into
-    /// `window_blocks` x 256B windows `W` (or with windowing disabled when `window_blocks == 0`).
+    /// Run single-pass compaction across `[first_address, pr.cursor())`.
     ///
     /// For each live object `obj`:
     /// 1. `move_obj(obj)` resolves forward references to `obj`, copies `obj` to its new location,
     ///    and returns `(new_obj, updated_to_cursor)`.
     /// 2. `OFFSET_VECTOR_SPEC` (for the first object in each 256B block) and `ALLOC_SPEC` are
     ///    immediately updated and flushed to memory.
-    /// 3. `after_move(new_obj, obj, w_old_end, w_new_start)` updates backward references via
-    ///    `forward()`, defers intra-window forward references, and threads cross-window forward
-    ///    references.
-    /// 4. Whenever a window `W` finishes (and at the end of compaction when `window_blocks > 0`),
-    ///    `flush_window(w_new_start)` resolves all deferred intra-window slots.
+    /// 3. `after_move(new_obj, obj)` updates backward references via `forward()`, defers far
+    ///    forward references in the side buffer, and threads remaining forward references.
     pub fn compact(
         &self,
         pr: &MonotonePageResource<VM>,
-        window_blocks: usize,
         move_obj: &mut impl FnMut(ObjectReference) -> (ObjectReference, Address),
-        after_move: &mut impl FnMut(ObjectReference, ObjectReference, Address, Address),
-        flush_window: &mut impl FnMut(Address),
+        after_move: &mut impl FnMut(ObjectReference, ObjectReference),
     ) -> Address {
         let start = self.first_address;
         let end = pr.cursor();
         // Set `calculated` before scanning so `forward()` can be called for backward references
-        // during `after_move` and for deferred intra-window references during `flush_window`.
+        // during `after_move` and for deferred far references at the end of the pass.
         self.calculated.store(true, Ordering::Relaxed);
 
         let new_top = if end <= start {
@@ -254,10 +248,8 @@ impl<VM: VMBinding> ForwardingMetadata<VM> {
                     OFFSET_VECTOR_SPEC.get_absolute_offset(),
                     start,
                     end,
-                    window_blocks,
                     move_obj,
                     after_move,
-                    flush_window,
                 )
             }
             #[cfg(any(not(target_pointer_width = "64"), feature = "extreme_assertions"))]
@@ -265,24 +257,10 @@ impl<VM: VMBinding> ForwardingMetadata<VM> {
                 use crate::util::linear_scan::RegionIterator;
                 let first_block = Block::from_aligned_address(start);
                 let last_block = Block::from_aligned_address(end);
-                let window_bytes = window_blocks.saturating_mul(Block::BYTES);
-                let mut w_old_end = if window_bytes == 0 {
-                    Address::ZERO
-                } else {
-                    (start + window_bytes).min(end)
-                };
-                let mut w_new_start = start;
                 let mut to = start;
                 self.new_top.store(to.as_usize(), Ordering::Relaxed);
                 for block in RegionIterator::<Block>::new(first_block, last_block) {
                     let block_start = block.start();
-                    if window_bytes != 0 && block_start >= w_old_end {
-                        flush_window(w_new_start);
-                        let offset = block_start - start;
-                        let win_start = start + (offset / window_bytes) * window_bytes;
-                        w_old_end = (win_start + window_bytes).min(end);
-                        w_new_start = to;
-                    }
                     let mut is_first = true;
                     MARK_SPEC.scan_non_zero_values::<u8>(
                         block_start,
@@ -302,12 +280,9 @@ impl<VM: VMBinding> ForwardingMetadata<VM> {
                             }
                             ALLOC_SPEC.store_atomic::<u8>(new_addr, 1, Ordering::Relaxed);
                             self.new_top.store(to.as_usize(), Ordering::Relaxed);
-                            after_move(new_obj, obj, w_old_end, w_new_start);
+                            after_move(new_obj, obj);
                         },
                     );
-                }
-                if window_bytes != 0 && to > start {
-                    flush_window(w_new_start);
                 }
                 to
             }
@@ -405,29 +380,18 @@ impl<VM: VMBinding> ForwardingMetadata<VM> {
 
 /// Fast 64-bit one-pass compaction scan over 512B bitmap words (two 256B blocks per `u64`).
 #[cfg(all(target_pointer_width = "64", not(feature = "extreme_assertions")))]
-#[allow(clippy::too_many_arguments)]
 unsafe fn compact_fast_impl(
     mark_base: Address,
     alloc_base: Address,
     offset_base: Address,
     start: Address,
     end: Address,
-    window_blocks: usize,
     move_obj: &mut impl FnMut(ObjectReference) -> (ObjectReference, Address),
-    after_move: &mut impl FnMut(ObjectReference, ObjectReference, Address, Address),
-    flush_window: &mut impl FnMut(Address),
+    after_move: &mut impl FnMut(ObjectReference, ObjectReference),
 ) -> Address {
     debug_assert!(start.is_aligned_to(BYTES_PER_BITMAP_WORD));
     let mut alloc_writer = AllocBitmapWriter::new(alloc_base, start);
     let mut to = start;
-
-    let window_bytes = window_blocks.saturating_mul(Block::BYTES);
-    let mut w_old_end = if window_bytes == 0 {
-        Address::ZERO
-    } else {
-        (start + window_bytes).min(end)
-    };
-    let mut w_new_start = start;
 
     let mut block_pair_addr = start;
     while block_pair_addr < end {
@@ -437,20 +401,11 @@ unsafe fn compact_fast_impl(
             // Process first 256B block in the pair (low 32 bits).
             let low = mark_word as u32;
             if low != 0 {
-                if window_bytes != 0 && block_pair_addr >= w_old_end {
-                    flush_window(w_new_start);
-                    let offset = block_pair_addr - start;
-                    let win_start = start + (offset / window_bytes) * window_bytes;
-                    w_old_end = (win_start + window_bytes).min(end);
-                    w_new_start = to;
-                }
                 to = process_block_marks(
                     block_pair_addr,
                     low,
                     offset_base,
                     &mut alloc_writer,
-                    w_old_end,
-                    w_new_start,
                     move_obj,
                     after_move,
                 );
@@ -460,20 +415,11 @@ unsafe fn compact_fast_impl(
             if second_block < end {
                 let high = (mark_word >> 32) as u32;
                 if high != 0 {
-                    if window_bytes != 0 && second_block >= w_old_end {
-                        flush_window(w_new_start);
-                        let offset = second_block - start;
-                        let win_start = start + (offset / window_bytes) * window_bytes;
-                        w_old_end = (win_start + window_bytes).min(end);
-                        w_new_start = to;
-                    }
                     to = process_block_marks(
                         second_block,
                         high,
                         offset_base,
                         &mut alloc_writer,
-                        w_old_end,
-                        w_new_start,
                         move_obj,
                         after_move,
                     );
@@ -484,24 +430,18 @@ unsafe fn compact_fast_impl(
     }
 
     alloc_writer.finish(start, to);
-    if window_bytes != 0 && to > start {
-        flush_window(w_new_start);
-    }
     to
 }
 
 #[cfg(all(target_pointer_width = "64", not(feature = "extreme_assertions")))]
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 unsafe fn process_block_marks(
     block_start: Address,
     mut bits: u32,
     offset_base: Address,
     alloc_writer: &mut AllocBitmapWriter,
-    w_old_end: Address,
-    w_new_start: Address,
     move_obj: &mut impl FnMut(ObjectReference) -> (ObjectReference, Address),
-    after_move: &mut impl FnMut(ObjectReference, ObjectReference, Address, Address),
+    after_move: &mut impl FnMut(ObjectReference, ObjectReference),
 ) -> Address {
     // First live object in the block: record its relocated address in the offset vector
     // without an extra branch inside the loop.
@@ -512,7 +452,7 @@ unsafe fn process_block_marks(
     let new_first_addr = new_first_obj.to_raw_address();
     offset_meta_addr(offset_base, block_start).store::<usize>(new_first_addr.as_usize());
     alloc_writer.set_and_flush(new_first_addr);
-    after_move(new_first_obj, first_obj, w_old_end, w_new_start);
+    after_move(new_first_obj, first_obj);
     bits &= bits - 1;
 
     while bits != 0 {
@@ -522,7 +462,7 @@ unsafe fn process_block_marks(
         let (new_obj, next_to) = move_obj(obj);
         to = next_to;
         alloc_writer.set_and_flush(new_obj.to_raw_address());
-        after_move(new_obj, obj, w_old_end, w_new_start);
+        after_move(new_obj, obj);
         bits &= bits - 1;
     }
     to
@@ -727,7 +667,6 @@ mod tests {
         let end = unsafe { Address::from_usize(HEAP_END) };
         let mut to = start;
         let mut moved_so_far: Vec<(usize, usize)> = Vec::new();
-        let mut flushes = 0usize;
 
         let new_top = unsafe {
             compact_fast_impl(
@@ -736,7 +675,6 @@ mod tests {
                 offset_base,
                 start,
                 end,
-                0,
                 &mut |obj| {
                     let old_addr = obj.to_raw_address().as_usize();
                     let size = live_objects
@@ -748,8 +686,7 @@ mod tests {
                     to += size;
                     (new_obj, to)
                 },
-                &mut |new_obj, old_obj, w_old_end, _| {
-                    assert_eq!(w_old_end, Address::ZERO);
+                &mut |new_obj, old_obj| {
                     let old_addr = old_obj.to_raw_address().as_usize();
                     let new_addr = new_obj.to_raw_address().as_usize();
                     moved_so_far.push((old_addr, new_addr));
@@ -782,13 +719,9 @@ mod tests {
                         }
                     }
                 },
-                &mut |_| {
-                    flushes += 1;
-                },
             )
         };
 
-        assert_eq!(flushes, 0);
         assert_eq!(new_top.as_usize(), sim_to);
         assert_eq!(moved_so_far, expected);
 
@@ -818,117 +751,6 @@ mod tests {
     }
 
     #[test]
-    fn test_window_boundaries_for_various_b() {
-        const HEAP_START: usize = 0x1000;
-        const HEAP_BYTES: usize = 8 * 1024;
-        const HEAP_END: usize = HEAP_START + HEAP_BYTES;
-
-        // Place objects in blocks 0, 1, 2, 3, 6, 16 (skipping empty blocks/windows).
-        let live_objects: Vec<(usize, usize)> = vec![
-            (HEAP_START + 0 * 256 + 16, 32),   // Block 0
-            (HEAP_START + 1 * 256 + 8, 24),    // Block 1 (high half of first 512B word)
-            (HEAP_START + 2 * 256 + 32, 48),   // Block 2
-            (HEAP_START + 3 * 256 + 64, 16),   // Block 3
-            (HEAP_START + 6 * 256 + 0, 64),    // Block 6 (skips blocks 4, 5)
-            (HEAP_START + 16 * 256 + 128, 32), // Block 16 (new 16-block window)
-        ];
-
-        for &b in &[0usize, 1, 2, 3, 16] {
-            let mut mark_buf = vec![0u64; HEAP_END / BYTES_PER_BITMAP_WORD];
-            let mut alloc_buf = vec![u64::MAX; HEAP_END / BYTES_PER_BITMAP_WORD];
-            let mut offset_buf = vec![usize::MAX; HEAP_END / Block::BYTES];
-
-            for &(addr, _) in &live_objects {
-                let word_idx = addr >> LOG_BYTES_PER_BITMAP_WORD;
-                let bit = (addr >> (LOG_BYTES_IN_WORD as usize)) & (BITS_IN_ADDRESS - 1);
-                mark_buf[word_idx] |= 1u64 << bit;
-            }
-
-            let mark_base = Address::from_mut_ptr(mark_buf.as_mut_ptr());
-            let alloc_base = Address::from_mut_ptr(alloc_buf.as_mut_ptr());
-            let offset_base = Address::from_mut_ptr(offset_buf.as_mut_ptr());
-
-            let start = unsafe { Address::from_usize(HEAP_START) };
-            let end = unsafe { Address::from_usize(HEAP_END) };
-            let to = std::cell::Cell::new(start);
-
-            let current_win_objs: std::cell::RefCell<Vec<(usize, usize)>> =
-                std::cell::RefCell::new(Vec::new());
-            let mut flush_events: Vec<(usize, usize)> = Vec::new();
-            let expected_new_start = std::cell::Cell::new(HEAP_START);
-
-            unsafe {
-                compact_fast_impl(
-                    mark_base,
-                    alloc_base,
-                    offset_base,
-                    start,
-                    end,
-                    b,
-                    &mut |obj| {
-                        let old_addr = obj.to_raw_address().as_usize();
-                        let size = live_objects
-                            .iter()
-                            .find(|&&(a, _)| a == old_addr)
-                            .unwrap()
-                            .1;
-                        let cur_to = to.get();
-                        let new_obj = ObjectReference::from_raw_address_unchecked(cur_to);
-                        to.set(cur_to + size);
-                        (new_obj, cur_to + size)
-                    },
-                    &mut |new_obj, old_obj, w_old_end, w_new_start| {
-                        let old_addr = old_obj.to_raw_address().as_usize();
-                        let new_addr = new_obj.to_raw_address().as_usize();
-                        if b == 0 {
-                            assert_eq!(w_old_end, Address::ZERO);
-                        } else {
-                            let win_idx = (old_addr - HEAP_START) / (b * Block::BYTES);
-                            let expected_end =
-                                (HEAP_START + (win_idx + 1) * b * Block::BYTES).min(HEAP_END);
-                            assert_eq!(w_old_end.as_usize(), expected_end);
-                            assert_eq!(w_new_start.as_usize(), expected_new_start.get());
-                        }
-                        current_win_objs.borrow_mut().push((old_addr, new_addr));
-                    },
-                    &mut |w_new_start| {
-                        assert_ne!(b, 0);
-                        assert_eq!(w_new_start.as_usize(), expected_new_start.get());
-                        let mut objs = current_win_objs.borrow_mut();
-                        // At flush time, every object in the finished window must resolve via forward_fast.
-                        for &(old_addr, new_addr) in objs.iter() {
-                            let got = forward_fast::<false>(
-                                mark_base,
-                                alloc_base,
-                                offset_base,
-                                Address::from_usize(old_addr),
-                            );
-                            assert_eq!(got.as_usize(), new_addr);
-                        }
-                        flush_events.push((w_new_start.as_usize(), objs.len()));
-                        objs.clear();
-                        expected_new_start.set(to.get().as_usize());
-                    },
-                );
-            }
-
-            let expected_flushes = match b {
-                0 => 0,
-                1 => 6,  // blocks 0, 1, 2, 3, 6, 16 each in own window
-                2 => 4,  // {0,1}, {2,3}, {6}, {16}
-                3 => 3,  // {0,1,2}, {3}, {6} -> wait: 3 is in [3,6), 6 is in [6,9), 16 is in [15,18) => 4!
-                16 => 2, // {0..6}, {16}
-                _ => unreachable!(),
-            };
-            if b == 3 {
-                assert_eq!(flush_events.len(), 4);
-            } else {
-                assert_eq!(flush_events.len(), expected_flushes);
-            }
-        }
-    }
-
-    #[test]
     fn test_empty_heap_compact() {
         const HEAP_BYTES: usize = 4096;
         let mark_buf = vec![0u64; HEAP_BYTES / BYTES_PER_BITMAP_WORD];
@@ -942,7 +764,6 @@ mod tests {
         let start = Address::ZERO;
         let end = unsafe { Address::from_usize(HEAP_BYTES) };
         let mut count = 0;
-        let mut flushes = 0;
         let new_top = unsafe {
             compact_fast_impl(
                 mark_base,
@@ -950,21 +771,16 @@ mod tests {
                 offset_base,
                 start,
                 end,
-                16,
                 &mut |_| {
                     count += 1;
                     unreachable!("no live objects")
                 },
-                &mut |_, _, _, _| {
+                &mut |_, _| {
                     unreachable!("no live objects")
-                },
-                &mut |_| {
-                    flushes += 1;
                 },
             )
         };
         assert_eq!(count, 0);
-        assert_eq!(flushes, 0);
         assert_eq!(new_top, start);
     }
 }

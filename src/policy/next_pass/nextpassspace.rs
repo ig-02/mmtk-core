@@ -5,10 +5,8 @@ use crate::policy::sft::{GCWorkerMutRef, SFT};
 use crate::policy::space::{CommonSpace, Space};
 use crate::scheduler::{GCWork, GCWorkScheduler, GCWorker, WorkBucketStage};
 use crate::util::alloc::allocator::align_allocation_no_fill;
-use crate::util::constants::{BYTES_IN_WORD, LOG_BYTES_IN_WORD};
 use crate::util::copy::CopySemantics;
 use crate::util::heap::{MonotonePageResource, PageResource};
-use crate::util::linear_scan::Region;
 use crate::util::metadata::extract_side_metadata;
 #[cfg(feature = "vo_bit")]
 use crate::util::metadata::vo_bit;
@@ -26,88 +24,107 @@ use std::sync::{Arc, Mutex};
 pub(crate) const TRACE_KIND_MARK: TraceKind = 0;
 pub(crate) const TRACE_KIND_FORWARD: TraceKind = 1;
 
-/// Default number of 256B blocks per window `W` (`16` blocks = 4 KiB window / 64 B slot bitvector).
-pub const DEFAULT_WINDOW_BLOCKS: usize = 16;
+/// Default forward-reference distance threshold (`8 MiB`) beyond which references are
+/// deferred into the side buffer instead of being pointer-threaded.
+pub const DEFAULT_FAR_DIST_BYTES: usize = 8 * 1024 * 1024;
 
-/// Environment variable to override the window size `B` (in 256B blocks) at runtime.
-pub const WINDOW_BLOCKS_ENV: &str = "MMTK_NEXTPASS_WINDOW_BLOCKS";
+/// Environment variable to override the far-reference distance threshold (supports `K`/`M`/`G` suffixes).
+pub const FAR_DIST_BYTES_ENV: &str = "MMTK_NEXTPASS_FAR_DIST_BYTES";
 
-/// Per-window slot bitvector recording word-aligned slot addresses inside `W` that hold
-/// intra-window forward references, deferring their update until `W` finishes compaction.
-struct WindowSlotBitvec {
-    words: Vec<u64>,
-    has_entries: bool,
-    max_dirty_word: usize,
+/// Default side-buffer capacity as a percentage of the maximum heap size (`1%`).
+pub const DEFAULT_BUFFER_PERCENT: f64 = 1.0;
+
+/// Environment variable to override the side-buffer capacity percentage of max heap size.
+pub const BUFFER_PERCENT_ENV: &str = "MMTK_NEXTPASS_BUFFER_PERCENT";
+
+/// Parse a byte size string with optional case-insensitive `K`/`KiB`, `M`/`MiB`, or `G`/`GiB` suffix.
+fn parse_size_bytes(val: &str) -> Option<usize> {
+    let s = val.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    let (num_str, mult): (&str, usize) = if let Some(n) = lower.strip_suffix("kib") {
+        (n, 1024)
+    } else if let Some(n) = lower.strip_suffix("mib") {
+        (n, 1024 * 1024)
+    } else if let Some(n) = lower.strip_suffix("gib") {
+        (n, 1024 * 1024 * 1024)
+    } else if let Some(n) = lower.strip_suffix('k') {
+        (n, 1024)
+    } else if let Some(n) = lower.strip_suffix('m') {
+        (n, 1024 * 1024)
+    } else if let Some(n) = lower.strip_suffix('g') {
+        (n, 1024 * 1024 * 1024)
+    } else {
+        (lower.as_str(), 1)
+    };
+    let num = num_str.trim().parse::<usize>().ok()?;
+    num.checked_mul(mult)
 }
 
-impl WindowSlotBitvec {
-    fn new(window_blocks: usize) -> Self {
-        let window_bytes = window_blocks.saturating_mul(forwarding::Block::BYTES);
-        let num_slots = window_bytes >> (LOG_BYTES_IN_WORD as usize);
-        let num_words = num_slots.div_ceil(64);
-        Self {
-            words: vec![0u64; num_words],
-            has_entries: false,
-            max_dirty_word: 0,
-        }
+/// Compute the maximum number of entries in the side buffer from `max_heap_bytes * (buffer_percent / 100)`.
+fn compute_buffer_capacity(
+    max_heap_bytes: usize,
+    buffer_percent: f64,
+    entry_size: usize,
+) -> usize {
+    if !buffer_percent.is_finite() || buffer_percent <= 0.0 || entry_size == 0 {
+        return 0;
     }
+    let budget_bytes = ((max_heap_bytes as f64) * (buffer_percent / 100.0)).floor() as usize;
+    budget_bytes / entry_size
+}
 
-    #[inline(always)]
-    fn try_record(&mut self, w_new_start: Address, slot_addr: Address) -> bool {
-        if slot_addr < w_new_start {
-            return false;
+/// Bounded flat side buffer storing post-copy slot addresses of far forward references
+/// for batch resolution at the end of the compaction pass.
+struct FarRefSideBuffer<S> {
+    slots: Vec<S>,
+    capacity: usize,
+}
+
+impl<S> FarRefSideBuffer<S> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            slots: Vec::with_capacity(capacity),
+            capacity,
         }
-        let byte_off = slot_addr - w_new_start;
-        if (byte_off & (BYTES_IN_WORD - 1)) != 0 {
-            return false;
-        }
-        let bit_idx = byte_off >> (LOG_BYTES_IN_WORD as usize);
-        let word_idx = bit_idx >> 6;
-        if word_idx >= self.words.len() {
-            return false;
-        }
-        self.words[word_idx] |= 1u64 << (bit_idx & 63);
-        if word_idx > self.max_dirty_word {
-            self.max_dirty_word = word_idx;
-        }
-        self.has_entries = true;
-        true
     }
 
     #[inline]
-    fn flush(&mut self, w_new_start: Address, mut f: impl FnMut(Address)) {
-        if !self.has_entries {
-            return;
+    fn clear(&mut self) {
+        self.slots.clear();
+    }
+
+    #[inline(always)]
+    fn try_push(&mut self, slot: S) -> bool {
+        if self.slots.len() < self.capacity {
+            self.slots.push(slot);
+            true
+        } else {
+            false
         }
-        for word_idx in 0..=self.max_dirty_word {
-            let mut word = self.words[word_idx];
-            if word != 0 {
-                self.words[word_idx] = 0;
-                let base_bit = word_idx << 6;
-                while word != 0 {
-                    let bit = word.trailing_zeros() as usize;
-                    let slot_addr =
-                        w_new_start + ((base_bit + bit) << (LOG_BYTES_IN_WORD as usize));
-                    f(slot_addr);
-                    word &= word - 1;
-                }
-            }
-        }
-        self.has_entries = false;
-        self.max_dirty_word = 0;
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[S] {
+        &self.slots
     }
 }
 
 /// [`NextPassSpace`] is a stop-the-world, single-threaded one-pass compactor
-/// extending [`NewPassSpace`](crate::policy::new_pass::NewPassSpace) by partitioning
-/// the heap into `B`-block windows `W` and deferring intra-window forward references
-/// in a `W`-dedicated slot bitvector (pseudo 2-pass per window) to avoid pointer threading.
+/// extending [`NewPassSpace`](crate::policy::new_pass::NewPassSpace) by deferring far
+/// forward references (`addr_dist >= far_dist_bytes`) into a bounded flat side buffer
+/// (reused across GCs) and batch-resolving them at the end of the compaction pass.
+/// When the side buffer reaches capacity, subsequent far forward references fall back to
+/// pointer threading.
 pub struct NextPassSpace<VM: VMBinding> {
     common: CommonSpace<VM>,
     pr: MonotonePageResource<VM>,
     forwarding: forwarding::ForwardingMetadata<VM>,
     scheduler: Arc<GCWorkScheduler<VM>>,
-    window_blocks: usize,
+    far_dist_bytes: usize,
+    side_buffer: Mutex<FarRefSideBuffer<VM::VMSlot>>,
 }
 
 #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
@@ -127,6 +144,7 @@ fn dist_bucket(dist_bytes: usize) -> usize {
 pub struct Counters {
     threaded: Arc<Mutex<EventCounter>>,
     deferred: Arc<Mutex<EventCounter>>,
+    deferred_overflow: Arc<Mutex<EventCounter>>,
     seen: Arc<Mutex<EventCounter>>,
     #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
     addr_dist: Vec<Arc<Mutex<EventCounter>>>,
@@ -139,6 +157,7 @@ impl Counters {
         Self {
             threaded: stats.new_event_counter("threaded", true, true),
             deferred: stats.new_event_counter("deferred", true, true),
+            deferred_overflow: stats.new_event_counter("deferred_overflow", true, true),
             seen: stats.new_event_counter("seen", true, true),
             #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
             addr_dist: (0..NUM_DIST_BUCKETS)
@@ -316,18 +335,32 @@ impl<VM: VMBinding> NextPassSpace<VM> {
             VM::VMObjectModel::UNIFIED_OBJECT_REFERENCE_ADDRESS,
             "NextPassSpace requires a unified object reference address model"
         );
-        let window_blocks = match std::env::var(WINDOW_BLOCKS_ENV) {
-            Ok(val) => match val.trim().parse::<usize>() {
-                Ok(v) => v,
-                Err(_) => {
+        let gc_trigger = *args.options.gc_trigger;
+        let far_dist_bytes = match std::env::var(FAR_DIST_BYTES_ENV) {
+            Ok(val) => match parse_size_bytes(&val) {
+                Some(v) => v,
+                None => {
                     warn!(
                         "Invalid {}='{}', falling back to {}",
-                        WINDOW_BLOCKS_ENV, val, DEFAULT_WINDOW_BLOCKS
+                        FAR_DIST_BYTES_ENV, val, DEFAULT_FAR_DIST_BYTES
                     );
-                    DEFAULT_WINDOW_BLOCKS
+                    DEFAULT_FAR_DIST_BYTES
                 }
             },
-            Err(_) => DEFAULT_WINDOW_BLOCKS,
+            Err(_) => DEFAULT_FAR_DIST_BYTES,
+        };
+        let buffer_percent = match std::env::var(BUFFER_PERCENT_ENV) {
+            Ok(val) => match val.trim().parse::<f64>() {
+                Ok(v) if v.is_finite() && v >= 0.0 => v,
+                _ => {
+                    warn!(
+                        "Invalid {}='{}', falling back to {}",
+                        BUFFER_PERCENT_ENV, val, DEFAULT_BUFFER_PERCENT
+                    );
+                    DEFAULT_BUFFER_PERCENT
+                }
+            },
+            Err(_) => DEFAULT_BUFFER_PERCENT,
         };
         let local_specs = extract_side_metadata(&[
             MetadataSpec::OnSide(forwarding::MARK_SPEC),
@@ -336,12 +369,23 @@ impl<VM: VMBinding> NextPassSpace<VM> {
         ]);
         let scheduler = args.scheduler.clone();
         let common = CommonSpace::new(args.into_policy_args(true, false, local_specs));
+        let max_heap_bytes = match gc_trigger {
+            crate::util::options::GCTriggerSelector::FixedHeapSize(s) => s,
+            crate::util::options::GCTriggerSelector::DynamicHeapSize(_, s) => s,
+            crate::util::options::GCTriggerSelector::Delegated => common.extent,
+        };
+        let capacity = compute_buffer_capacity(
+            max_heap_bytes,
+            buffer_percent,
+            std::mem::size_of::<VM::VMSlot>(),
+        );
         NextPassSpace {
             pr: MonotonePageResource::new_contiguous(common.start, common.extent, vm_map),
             forwarding: forwarding::ForwardingMetadata::new(common.start),
             common,
             scheduler,
-            window_blocks,
+            far_dist_bytes,
+            side_buffer: Mutex::new(FarRefSideBuffer::new(capacity)),
         }
     }
 
@@ -450,18 +494,20 @@ impl<VM: VMBinding> NextPassSpace<VM> {
         }
     }
 
-    /// Single-pass compaction with `B`-block window deferral:
+    /// Single-pass compaction with far-reference side-buffer deferral:
     /// 1. Compute destination `new_obj` from the bump cursor `to`.
-    /// 2. Walk and reset the threading list on `obj` (updating cross-window forward references
+    /// 2. Walk and reset the threading list on `obj` (updating threaded forward references
     ///    to `new_obj` and restoring `obj`'s original header/Klass* before reading its size).
     /// 3. Copy `obj` to `new_obj` if `new_obj != obj`, and record `OFFSET_VECTOR` + `ALLOC_SPEC`.
     /// 4. Scan `new_obj`'s slots:
-    ///    - Forward references inside the current window `W` (`o_addr < w_old_end`) are recorded
-    ///      in `window_bitvec` without threading.
-    ///    - Cross-window forward references are threaded via `push_threading_list`.
+    ///    - Far forward references (`o_addr - old_addr >= far_dist_bytes`) are pushed into
+    ///      `side_buffer` without threading if capacity remains; on overflow, they fall back
+    ///      to `push_threading_list`.
+    ///    - Short forward references (`o_addr - old_addr < far_dist_bytes`) are threaded via
+    ///      `push_threading_list` (same as `NewPass`).
     ///    - Self-references (`o == old`) are updated directly to `new_obj`.
     ///    - Backward references (`o < old`) are resolved via `forward()`.
-    /// 5. When `W` finishes, `window_bitvec` is flushed and every deferred slot is updated via `forward()`.
+    /// 5. At the end of the compaction pass, all slots in `side_buffer` are batch-resolved via `forward()`.
     pub fn compact<const CAN_BMI2: bool>(&self, worker: &mut GCWorker<VM>, counters: &Counters) {
         #[cfg(feature = "vo_bit")]
         {
@@ -486,7 +532,9 @@ impl<VM: VMBinding> NextPassSpace<VM> {
         let mut seen: u64 = 0;
         let mut threaded: u64 = 0;
         let mut deferred: u64 = 0;
-        let window_bitvec = std::cell::RefCell::new(WindowSlotBitvec::new(self.window_blocks));
+        let mut deferred_overflow: u64 = 0;
+        let mut side_buf = self.side_buffer.lock().unwrap();
+        side_buf.clear();
         #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
         let mut local_addr_dist = [0u64; NUM_DIST_BUCKETS];
         #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
@@ -495,7 +543,6 @@ impl<VM: VMBinding> NextPassSpace<VM> {
         let mut to = self.forwarding.first_address;
         let new_top = self.forwarding.compact(
             &self.pr,
-            self.window_blocks,
             &mut |obj: ObjectReference| {
                 let align = VM::VMObjectModel::get_align_when_copied(obj);
                 let offset = VM::VMObjectModel::get_align_offset_when_copied(obj);
@@ -534,10 +581,7 @@ impl<VM: VMBinding> NextPassSpace<VM> {
                 to = new_addr + copied_size;
                 (new_obj, to)
             },
-            &mut |new_obj: ObjectReference,
-                  old: ObjectReference,
-                  w_old_end: Address,
-                  w_new_start: Address| {
+            &mut |new_obj: ObjectReference, old: ObjectReference| {
                 assert!(
                     VM::VMScanning::support_slot_enqueuing(worker.tls, new_obj),
                     "NextPassSpace requires slot enqueuing support for pointer threading"
@@ -549,28 +593,25 @@ impl<VM: VMBinding> NextPassSpace<VM> {
                             let o_addr = o.to_raw_address();
                             let old_addr = old.to_raw_address();
                             if o_addr > old_addr {
-                                if o_addr < w_old_end
-                                    && window_bitvec
-                                        .borrow_mut()
-                                        .try_record(w_new_start, s.as_address())
-                                {
+                                let dist = o_addr.as_usize() - old_addr.as_usize();
+                                if dist >= self.far_dist_bytes && side_buf.try_push(s) {
                                     deferred += 1;
                                     trace!(
-                                        "window-deferred {} -> {} (w_old_end={})",
+                                        "far-deferred {} -> {} (dist={})",
                                         s.as_address(),
                                         o,
-                                        w_old_end
+                                        dist
                                     );
                                 } else {
+                                    if dist >= self.far_dist_bytes {
+                                        deferred_overflow += 1;
+                                    }
                                     threaded += 1;
                                     #[cfg(any(
                                         feature = "newpass_distances",
                                         feature = "oldpass_distances"
                                     ))]
                                     {
-                                        let dist = o_addr
-                                            .as_usize()
-                                            .saturating_sub(old_addr.as_usize());
                                         local_addr_dist[dist_bucket(dist)] += 1;
                                     }
                                     trace!("threading {} -> {}", s.as_address(), o);
@@ -594,23 +635,30 @@ impl<VM: VMBinding> NextPassSpace<VM> {
                     }
                 });
             },
-            &mut |w_new_start: Address| {
-                window_bitvec.borrow_mut().flush(w_new_start, |slot_addr| {
-                    let raw = unsafe { slot_addr.load::<Address>() };
-                    let o = unsafe { ObjectReference::from_raw_address_unchecked(raw) };
-                    let new_o = self.forward::<CAN_BMI2>(o, true);
-                    trace!("window-deferred fixup {} : {} -> {}", slot_addr, o, new_o);
-                    unsafe { slot_addr.store(new_o) };
-                });
-            },
         );
 
+        for &s in side_buf.as_slice() {
+            if let Some(o) = s.load() {
+                let new_o = self.forward::<CAN_BMI2>(o, true);
+                trace!("far-deferred fixup {} : {} -> {}", s.as_address(), o, new_o);
+                s.store(new_o);
+            }
+        }
+        side_buf.clear();
+        drop(side_buf);
+
         debug!(
-            "NextPass compact end: to = {}, deferred = {}, threaded = {}",
-            new_top, deferred, threaded
+            "NextPass compact end: to = {}, deferred = {}, deferred_overflow = {}, threaded = {}",
+            new_top, deferred, deferred_overflow, threaded
         );
         counters.threaded.clone().lock().unwrap().inc_by(threaded);
         counters.deferred.clone().lock().unwrap().inc_by(deferred);
+        counters
+            .deferred_overflow
+            .clone()
+            .lock()
+            .unwrap()
+            .inc_by(deferred_overflow);
         counters.seen.clone().lock().unwrap().inc_by(seen);
         #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
         {
@@ -689,40 +737,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_window_slot_bitvec_record_flush_and_reset() {
-        let mut bv = WindowSlotBitvec::new(16); // 4 KiB -> 512 slots -> 8 u64 words
-        assert_eq!(bv.words.len(), 8);
+    fn test_parse_size_bytes() {
+        assert_eq!(parse_size_bytes("0"), Some(0));
+        assert_eq!(parse_size_bytes(" 1024 "), Some(1024));
+        assert_eq!(parse_size_bytes("4K"), Some(4 * 1024));
+        assert_eq!(parse_size_bytes("4kib"), Some(4 * 1024));
+        assert_eq!(parse_size_bytes("8M"), Some(8 * 1024 * 1024));
+        assert_eq!(parse_size_bytes("8MiB"), Some(8 * 1024 * 1024));
+        assert_eq!(parse_size_bytes("1G"), Some(1024 * 1024 * 1024));
+        assert_eq!(parse_size_bytes("2gib"), Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(parse_size_bytes(""), None);
+        assert_eq!(parse_size_bytes("abc"), None);
+        assert_eq!(parse_size_bytes("8T"), None);
+        assert_eq!(parse_size_bytes("-1M"), None);
+    }
 
-        let w_new_start = unsafe { Address::from_usize(0x10_0000) };
+    #[test]
+    fn test_compute_buffer_capacity() {
+        // 512 MiB * 1% / 8 bytes = 671,088 entries
+        let cap = compute_buffer_capacity(512 * 1024 * 1024, 1.0, 8);
+        assert_eq!(cap, (512 * 1024 * 1024 / 100) / 8);
+        assert_eq!(compute_buffer_capacity(512 * 1024 * 1024, 0.0, 8), 0);
+        assert_eq!(compute_buffer_capacity(512 * 1024 * 1024, -1.0, 8), 0);
+        assert_eq!(compute_buffer_capacity(512 * 1024 * 1024, f64::NAN, 8), 0);
+        assert_eq!(compute_buffer_capacity(512 * 1024 * 1024, 1.0, 0), 0);
+    }
 
-        // Out-of-range and unaligned slots should be rejected cleanly.
-        assert!(!bv.try_record(w_new_start, w_new_start - BYTES_IN_WORD));
-        assert!(!bv.try_record(w_new_start, w_new_start + 4usize));
-        assert!(!bv.try_record(w_new_start, w_new_start + (16usize * 256)));
+    #[test]
+    fn test_far_ref_side_buffer_push_overflow_clear_and_zero_cap() {
+        let mut buf = FarRefSideBuffer::new(3);
+        assert!(buf.as_slice().is_empty());
 
-        // Record slots spanning multiple u64 words (word 0, word 2, word 7).
-        let expected = vec![
-            w_new_start + 0usize,
-            w_new_start + BYTES_IN_WORD * 3,
-            w_new_start + BYTES_IN_WORD * 130,
-            w_new_start + BYTES_IN_WORD * 511,
-        ];
-        for &addr in &expected {
-            assert!(bv.try_record(w_new_start, addr));
-        }
+        assert!(buf.try_push(10usize));
+        assert!(buf.try_push(20usize));
+        assert!(buf.try_push(30usize));
+        assert!(!buf.try_push(40usize));
+        assert_eq!(buf.as_slice(), &[10, 20, 30]);
 
-        let mut flushed = Vec::new();
-        bv.flush(w_new_start, |addr| flushed.push(addr));
-        assert_eq!(flushed, expected);
+        buf.clear();
+        assert!(buf.as_slice().is_empty());
+        assert!(buf.try_push(99usize));
+        assert_eq!(buf.as_slice(), &[99]);
 
-        // Second flush after auto-reset should yield nothing.
-        let mut flushed_again = Vec::new();
-        bv.flush(w_new_start, |addr| flushed_again.push(addr));
-        assert!(flushed_again.is_empty());
-
-        // Zero-sized window bitvec rejects everything and flushes nothing.
-        let mut zero_bv = WindowSlotBitvec::new(0);
-        assert!(!zero_bv.try_record(w_new_start, w_new_start));
-        zero_bv.flush(w_new_start, |_| unreachable!("no entries"));
+        let mut zero_buf = FarRefSideBuffer::<usize>::new(0);
+        assert!(!zero_buf.try_push(1));
+        assert!(zero_buf.as_slice().is_empty());
     }
 }

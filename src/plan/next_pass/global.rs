@@ -25,8 +25,8 @@ use enum_map::EnumMap;
 use mmtk_macros::{HasSpaces, PlanTraceObject};
 
 /// [`NextPass`] implements a stop-the-world, single-threaded one-pass compactor
-/// extending [`NewPass`](crate::plan::new_pass::NewPass) with `B`-block window deferral
-/// for intra-window forward references.
+/// extending [`NewPass`](crate::plan::new_pass::NewPass) with bounded side-buffer
+/// deferral for far forward references.
 #[derive(HasSpaces, PlanTraceObject)]
 pub struct NextPass<VM: VMBinding> {
     #[parent]
@@ -94,9 +94,10 @@ impl<VM: VMBinding> Plan for NextPass<VM> {
         scheduler.work_buckets[WorkBucketStage::Prepare]
             .add(Prepare::<NextPassWorkContext<VM>>::new(self));
 
-        // Single-pass compaction with window deferral: move objects, populate offset vector +
-        // alloc bitmap, resolve backward references via forward(), defer intra-window forward
-        // references in the window bitvector, and thread cross-window forward references.
+        // Single-pass compaction with far-reference deferral: move objects, populate offset
+        // vector + alloc bitmap, resolve backward references via forward(), thread short forward
+        // references, defer far forward references into the bounded side buffer (falling back
+        // to threading on overflow), and batch-resolve deferred slots at the end of the pass.
         scheduler.work_buckets[WorkBucketStage::CalculateForwarding]
             .add_boxed(self.next_pass_space.compact_task(&self.counters));
 

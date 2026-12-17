@@ -57,6 +57,9 @@ pub enum PlanSelector {
     /// A single-threaded one-pass mark-compact collector blending IBM MC's
     /// first-word mark bitmap, offset vector, and alloc bitmap with pointer threading.
     NewPass,
+    /// A single-threaded one-pass mark-compact collector extending NewPass with
+    /// intra-window bitvector deferral to avoid pointer threading on short forward references.
+    NextPass,
     /// A single-threaded mark-compact collector implementing the IBM MC algorithm
     /// (Abuaiadh et al., OOPSLA '04).
     IBMMC,

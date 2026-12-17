@@ -34,6 +34,7 @@ pub fn test_allocator_info() {
                 | PlanSelector::OnePass
                 | PlanSelector::OldPass
                 | PlanSelector::NewPass
+                | PlanSelector::NextPass
                 | PlanSelector::Threaded
                 | PlanSelector::ConcurrentImmix
                 | PlanSelector::StickyImmix => {

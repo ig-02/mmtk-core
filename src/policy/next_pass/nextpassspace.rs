@@ -541,6 +541,8 @@ impl<VM: VMBinding> NextPassSpace<VM> {
         let mut local_live_dist = [0u64; NUM_DIST_BUCKETS];
 
         let mut to = self.forwarding.first_address;
+        #[cfg(feature = "compaction_phase_stats")]
+        let main_phase = crate::util::statistics::phase_profiler::PhaseGuard::enter("compact_main");
         let new_top = self.forwarding.compact(
             &self.pr,
             &mut |obj: ObjectReference| {
@@ -636,14 +638,15 @@ impl<VM: VMBinding> NextPassSpace<VM> {
                 });
             },
         );
+        #[cfg(feature = "compaction_phase_stats")]
+        drop(main_phase);
 
-        for &s in side_buf.as_slice() {
-            if let Some(o) = s.load() {
-                let new_o = self.forward::<CAN_BMI2>(o, true);
-                trace!("far-deferred fixup {} : {} -> {}", s.as_address(), o, new_o);
-                s.store(new_o);
-            }
-        }
+        #[cfg(feature = "compaction_phase_stats")]
+        let side_buf_phase =
+            crate::util::statistics::phase_profiler::PhaseGuard::enter("compact_side_buf");
+        self.resolve_side_buffer::<CAN_BMI2>(side_buf.as_slice());
+        #[cfg(feature = "compaction_phase_stats")]
+        drop(side_buf_phase);
         side_buf.clear();
         drop(side_buf);
 
@@ -676,7 +679,20 @@ impl<VM: VMBinding> NextPassSpace<VM> {
         self.pr.reset_cursor(new_top);
     }
 
+    #[inline(never)]
+    fn resolve_side_buffer<const CAN_BMI2: bool>(&self, slots: &[VM::VMSlot]) {
+        for &s in slots {
+            if let Some(o) = s.load() {
+                let new_o = self.forward::<CAN_BMI2>(o, true);
+                trace!("far-deferred fixup {} : {} -> {}", s.as_address(), o, new_o);
+                s.store(new_o);
+            }
+        }
+    }
+
     fn update_slots<const CAN_BMI2: bool>(&self, slots: &[VM::VMSlot]) {
+        #[cfg(feature = "compaction_phase_stats")]
+        let _phase = crate::util::statistics::phase_profiler::PhaseGuard::enter("update_slots");
         for s in slots {
             if let Some(o) = s.load() {
                 if self.in_space(o) {

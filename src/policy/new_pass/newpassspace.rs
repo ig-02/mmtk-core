@@ -366,6 +366,8 @@ impl<VM: VMBinding> NewPassSpace<VM> {
     /// 4. Scan `new_obj`'s slots: thread forward references (`o > old`), directly update
     ///    self-references (`o == old`), and resolve backward references (`o < old`) via `forward()`.
     pub fn compact<const CAN_BMI2: bool>(&self, worker: &mut GCWorker<VM>, counters: &Counters) {
+        #[cfg(feature = "compaction_phase_stats")]
+        let _phase = crate::util::statistics::phase_profiler::PhaseGuard::enter("compact");
         #[cfg(feature = "vo_bit")]
         {
             let start = self.forwarding.first_address;
@@ -499,6 +501,8 @@ impl<VM: VMBinding> NewPassSpace<VM> {
     }
 
     fn update_slots<const CAN_BMI2: bool>(&self, slots: &[VM::VMSlot]) {
+        #[cfg(feature = "compaction_phase_stats")]
+        let _phase = crate::util::statistics::phase_profiler::PhaseGuard::enter("update_slots");
         for s in slots {
             if let Some(o) = s.load() {
                 if self.in_space(o) {

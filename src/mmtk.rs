@@ -34,6 +34,68 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+#[cfg(target_os = "linux")]
+fn perf_ctl_send(cmd: &str) {
+    use std::fs::{File, OpenOptions};
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::OnceLock;
+
+    type PerfCtlState = Option<(File, Option<BufReader<File>>)>;
+    static PERF_CTL: OnceLock<Mutex<PerfCtlState>> = OnceLock::new();
+
+    let state = PERF_CTL.get_or_init(|| {
+        let ctl_path = match std::env::var("MMTK_PERF_CTL_FIFO") {
+            Ok(v) if !v.trim().is_empty() => v,
+            _ => return Mutex::new(None),
+        };
+        let ctl_file = match OpenOptions::new().write(true).open(ctl_path.trim()) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!(
+                    "[PerfCtl] Warning: failed to open MMTK_PERF_CTL_FIFO '{}': {}",
+                    ctl_path, e
+                );
+                return Mutex::new(None);
+            }
+        };
+        let ack_reader = match std::env::var("MMTK_PERF_ACK_FIFO") {
+            Ok(v) if !v.trim().is_empty() => match File::open(v.trim()) {
+                Ok(f) => Some(BufReader::new(f)),
+                Err(e) => {
+                    eprintln!(
+                        "[PerfCtl] Warning: failed to open MMTK_PERF_ACK_FIFO '{}': {}",
+                        v, e
+                    );
+                    None
+                }
+            },
+            _ => None,
+        };
+        Mutex::new(Some((ctl_file, ack_reader)))
+    });
+
+    let mut guard = state.lock().unwrap();
+    if let Some((ctl, ack)) = guard.as_mut() {
+        if let Err(e) = ctl.write_all(cmd.as_bytes()).and_then(|_| ctl.flush()) {
+            eprintln!("[PerfCtl] Warning: failed to send '{}': {}", cmd.trim(), e);
+            return;
+        }
+        if let Some(reader) = ack.as_mut() {
+            let mut line = String::new();
+            if let Err(e) = reader.read_line(&mut line) {
+                eprintln!(
+                    "[PerfCtl] Warning: failed to read ack for '{}': {}",
+                    cmd.trim(),
+                    e
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn perf_ctl_send(_cmd: &str) {}
+
 lazy_static! {
     // I am not sure if we should include these mmappers as part of MMTk struct.
     // The considerations are:
@@ -324,6 +386,7 @@ impl<VM: VMBinding> MMTK<VM> {
         self.handle_user_collection_request(tls, true, true);
         self.state.inside_harness.store(true, Ordering::SeqCst);
         self.stats.start_all();
+        perf_ctl_send("enable\n");
         self.scheduler.enable_stat();
     }
 
@@ -331,6 +394,7 @@ impl<VM: VMBinding> MMTK<VM> {
     /// statistics, and print out the collected statistics in a defined format.
     /// This is usually called by the benchmark harness right after the actual benchmark.
     pub fn harness_end(&'static self) {
+        perf_ctl_send("disable\n");
         self.stats.stop_all(self);
         self.state.inside_harness.store(false, Ordering::SeqCst);
         probe!(mmtk, harness_end);

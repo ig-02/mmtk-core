@@ -8,7 +8,7 @@ use crate::plan::global::{BasePlan, CommonPlan};
 use crate::plan::ibm_mc::mutator::ALLOCATOR_MAPPING;
 use crate::plan::plan_constraints::MAX_NON_LOS_ALLOC_BYTES_COPYING_PLAN;
 use crate::plan::{AllocationSemantics, Plan, PlanConstraints};
-use crate::policy::ibm_mc::IBMMCSpace;
+use crate::policy::ibm_mc::{Counters, IBMMCSpace};
 use crate::policy::space::Space;
 use crate::scheduler::gc_work::*;
 use crate::scheduler::{GCWorkScheduler, GCWorker, WorkBucketStage};
@@ -33,6 +33,7 @@ pub struct IBMMC<VM: VMBinding> {
     pub common: CommonPlan<VM>,
     #[space]
     pub ibm_mc_space: IBMMCSpace<VM>,
+    pub counters: Counters,
     remset: RemSet<VM>,
 }
 
@@ -105,7 +106,7 @@ impl<VM: VMBinding> Plan for IBMMC<VM> {
 
         // Phase 2 (Fixup Phase): scan relocated live objects via alloc bitmap and update references.
         scheduler.work_buckets[WorkBucketStage::Compact]
-            .add_boxed(self.ibm_mc_space.fixup_task());
+            .add_boxed(self.ibm_mc_space.fixup_task(&self.counters));
 
         // Release global/collectors/mutators
         scheduler.work_buckets[WorkBucketStage::Release]
@@ -173,6 +174,7 @@ impl<VM: VMBinding> Plan for IBMMC<VM> {
 
 impl<VM: VMBinding> IBMMC<VM> {
     pub fn new(args: CreateGeneralPlanArgs<VM>) -> Self {
+        let stats = args.stats;
         let scheduler = args.scheduler.clone();
 
         let mut plan_args = CreateSpecificPlanArgs {
@@ -189,6 +191,7 @@ impl<VM: VMBinding> IBMMC<VM> {
                 VMRequest::discontiguous(),
             )),
             common: CommonPlan::new(plan_args),
+            counters: Counters::new(stats),
             remset: RemSet::new(scheduler.num_workers()),
         };
 

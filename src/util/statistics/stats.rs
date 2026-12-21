@@ -8,6 +8,8 @@ use crate::vm::VMBinding;
 use pfm::Perfmon;
 #[cfg(feature = "oldpass_threading_stats")]
 use crate::policy::old_pass::threading_stats::GcPerfDiffable;
+#[cfg(feature = "compaction_phase_stats")]
+use crate::util::statistics::phase_profiler::{self, PhaseGcPerfDiffable};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -56,6 +58,10 @@ pub struct Stats {
     gc_instructions: Arc<Mutex<LongCounter<GcPerfDiffable>>>,
     #[cfg(feature = "oldpass_threading_stats")]
     gc_cycles: Arc<Mutex<LongCounter<GcPerfDiffable>>>,
+    #[cfg(feature = "compaction_phase_stats")]
+    phase_gc_cycles: Arc<Mutex<LongCounter<PhaseGcPerfDiffable>>>,
+    #[cfg(feature = "compaction_phase_stats")]
+    phase_gc_instructions: Arc<Mutex<LongCounter<PhaseGcPerfDiffable>>>,
     pub shared: Arc<SharedStats>,
     counters: Mutex<Vec<Arc<Mutex<dyn Counter + Send>>>>,
 }
@@ -117,6 +123,26 @@ impl Stats {
         )));
         #[cfg(feature = "oldpass_threading_stats")]
         counters.push(gc_cycles.clone());
+        #[cfg(feature = "compaction_phase_stats")]
+        let phase_gc_cycles = Arc::new(Mutex::new(LongCounter::new(
+            "phase_gc_cycles".to_string(),
+            shared.clone(),
+            true,
+            false,
+            PhaseGcPerfDiffable::new_cycles(),
+        )));
+        #[cfg(feature = "compaction_phase_stats")]
+        counters.push(phase_gc_cycles.clone());
+        #[cfg(feature = "compaction_phase_stats")]
+        let phase_gc_instructions = Arc::new(Mutex::new(LongCounter::new(
+            "phase_gc_instructions".to_string(),
+            shared.clone(),
+            true,
+            false,
+            PhaseGcPerfDiffable::new_instructions(),
+        )));
+        #[cfg(feature = "compaction_phase_stats")]
+        counters.push(phase_gc_instructions.clone());
         Stats {
             gc_count: AtomicUsize::new(0),
             total_time: t,
@@ -126,6 +152,10 @@ impl Stats {
             gc_instructions,
             #[cfg(feature = "oldpass_threading_stats")]
             gc_cycles,
+            #[cfg(feature = "compaction_phase_stats")]
+            phase_gc_cycles,
+            #[cfg(feature = "compaction_phase_stats")]
+            phase_gc_instructions,
             shared,
             counters: Mutex::new(counters),
         }
@@ -240,6 +270,16 @@ impl Stats {
                 self.gc_cycles.lock().unwrap().get_total(Some(false)),
             );
         }
+        #[cfg(feature = "compaction_phase_stats")]
+        phase_profiler::report_summary(
+            self.get_phase() / 2,
+            self.total_time.lock().unwrap().get_total(Some(false)),
+            self.phase_gc_cycles.lock().unwrap().get_total(Some(false)),
+            self.phase_gc_instructions
+                .lock()
+                .unwrap()
+                .get_total(Some(false)),
+        );
         println!("------------------------------ End MMTk Statistics -----------------------------")
     }
 
@@ -296,6 +336,8 @@ impl Stats {
             panic!("calling Stats.startAll() while stats running");
         }
         self.shared.set_gathering_stats(true);
+        #[cfg(feature = "compaction_phase_stats")]
+        phase_profiler::start_gathering();
 
         for c in &(*counters) {
             let mut ctr = c.lock().unwrap();
@@ -311,6 +353,8 @@ impl Stats {
     }
 
     fn stop_all_counters(&self) {
+        #[cfg(feature = "compaction_phase_stats")]
+        phase_profiler::stop_gathering();
         let counters = self.counters.lock().unwrap();
         for c in &(*counters) {
             c.lock().unwrap().stop();

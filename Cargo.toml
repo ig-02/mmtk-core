@@ -226,6 +226,9 @@ newpass_distances = []
 # Measure time, instructions, and CPU cycles of pointer threading in OldPass.
 oldpass_threading_stats = []
 
+# Measure coarse compaction phase time, CPU cycles, and instructions for IBMMC/NewPass/NextPass.
+compaction_phase_stats = []
+
 # To collect statistics for each GC work packet. Enabling this may introduce a small overhead (several percentage slowdown on benchmark time).
 work_packet_stats = []
 

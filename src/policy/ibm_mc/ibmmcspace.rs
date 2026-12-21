@@ -12,15 +12,57 @@ use crate::util::metadata::extract_side_metadata;
 use crate::util::metadata::vo_bit;
 use crate::util::metadata::MetadataSpec;
 use crate::util::object_enum::{self, ObjectEnumerator};
+use crate::util::statistics::counter::EventCounter;
+use crate::util::statistics::stats::Stats;
 use crate::util::{Address, ObjectReference};
 use crate::vm::slot::Slot;
 use crate::MMTK;
 use crate::{vm::*, ObjectQueue};
 use atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub(crate) const TRACE_KIND_MARK: TraceKind = 0;
 pub(crate) const TRACE_KIND_FORWARD: TraceKind = 1;
+
+#[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+const NUM_DIST_BUCKETS: usize = 33;
+
+#[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+#[inline]
+fn dist_bucket(dist_bytes: usize) -> usize {
+    let b = if dist_bytes == 0 {
+        0
+    } else {
+        dist_bytes.ilog2() as usize
+    };
+    b.min(NUM_DIST_BUCKETS - 1)
+}
+
+pub struct Counters {
+    forward: Arc<Mutex<EventCounter>>,
+    seen: Arc<Mutex<EventCounter>>,
+    #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+    addr_dist: Vec<Arc<Mutex<EventCounter>>>,
+    #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+    live_dist: Vec<Arc<Mutex<EventCounter>>>,
+}
+
+impl Counters {
+    pub fn new(stats: &Stats) -> Self {
+        Self {
+            forward: stats.new_event_counter("forward", true, true),
+            seen: stats.new_event_counter("seen", true, true),
+            #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+            addr_dist: (0..NUM_DIST_BUCKETS)
+                .map(|v| stats.new_event_counter(&format!("addr_dist.{v}"), true, true))
+                .collect(),
+            #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+            live_dist: (0..NUM_DIST_BUCKETS)
+                .map(|v| stats.new_event_counter(&format!("live_dist.{v}"), true, true))
+                .collect(),
+        }
+    }
+}
 
 /// [`IBMMCSpace`] is a stop-the-world, single-threaded implementation of the
 /// IBM Mark-Compact algorithm described in Abuaiadh et al.,
@@ -30,6 +72,8 @@ pub struct IBMMCSpace<VM: VMBinding> {
     pr: MonotonePageResource<VM>,
     forwarding: forwarding::ForwardingMetadata<VM>,
     scheduler: Arc<GCWorkScheduler<VM>>,
+    #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+    old_addrs: Mutex<Vec<Address>>,
 }
 
 impl<VM: VMBinding> SFT for IBMMCSpace<VM> {
@@ -208,6 +252,8 @@ impl<VM: VMBinding> IBMMCSpace<VM> {
             forwarding: forwarding::ForwardingMetadata::new(common.start),
             common,
             scheduler,
+            #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+            old_addrs: Mutex::new(Vec::new()),
         }
     }
 
@@ -309,17 +355,19 @@ impl<VM: VMBinding> IBMMCSpace<VM> {
         Box::new(MoveObjects::<VM>::new(self))
     }
 
-    pub fn fixup_task(&'static self) -> Box<dyn GCWork<VM>> {
+    pub fn fixup_task(&'static self, counters: &'static Counters) -> Box<dyn GCWork<VM>> {
         if self.forwarding.supports_bmi2() {
-            Box::new(FixUp::<VM, true>::new(self))
+            Box::new(FixUp::<VM, true>::new(self, counters))
         } else {
-            Box::new(FixUp::<VM, false>::new(self))
+            Box::new(FixUp::<VM, false>::new(self, counters))
         }
     }
 
     /// Phase 1 (Moving Phase): slide all marked objects to lower addresses and record
     /// the offset vector + alloc bitmap.
     pub fn move_objects(&self) {
+        #[cfg(feature = "compaction_phase_stats")]
+        let _phase = crate::util::statistics::phase_profiler::PhaseGuard::enter("move_objects");
         #[cfg(feature = "vo_bit")]
         {
             let start = self.forwarding.first_address;
@@ -340,10 +388,17 @@ impl<VM: VMBinding> IBMMCSpace<VM> {
             }
         }
 
+        #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+        let mut old_addrs = self.old_addrs.lock().unwrap();
+        #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+        old_addrs.clear();
+
         let mut to = self.forwarding.first_address;
         let new_top = self
             .forwarding
             .move_objects(&self.pr, &mut |obj: ObjectReference| {
+                #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+                old_addrs.push(obj.to_raw_address());
                 let align = VM::VMObjectModel::get_align_when_copied(obj);
                 let offset = VM::VMObjectModel::get_align_offset_when_copied(obj);
                 let new_addr = align_allocation_no_fill::<VM>(to, align, offset);
@@ -372,18 +427,59 @@ impl<VM: VMBinding> IBMMCSpace<VM> {
 
     /// Phase 2 (Fixup Phase): scan all live relocated objects via `ALLOC_SPEC` and update
     /// every in-space reference using the mark bitmap, offset vector, and alloc bitmap.
-    pub fn fixup<const CAN_BMI2: bool>(&self, worker: &mut GCWorker<VM>) {
+    pub fn fixup<const CAN_BMI2: bool>(&self, worker: &mut GCWorker<VM>, counters: &Counters) {
+        #[cfg(feature = "compaction_phase_stats")]
+        let _phase = crate::util::statistics::phase_profiler::PhaseGuard::enter("fixup");
         let start = self.forwarding.first_address;
         let end = self.forwarding.new_top();
         if end <= start {
             return;
         }
+        let mut seen: u64 = 0;
+        let mut forward: u64 = 0;
+        #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+        let mut local_addr_dist = [0u64; NUM_DIST_BUCKETS];
+        #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+        let mut local_live_dist = [0u64; NUM_DIST_BUCKETS];
+        #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+        let mut old_addrs = self.old_addrs.lock().unwrap();
+        #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+        let mut obj_idx: usize = 0;
+
         self.forwarding.scan_alloc_objects(start, end, &mut |object| {
+            #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+            let old_addr = {
+                let a = old_addrs[obj_idx];
+                obj_idx += 1;
+                a
+            };
             if VM::VMScanning::support_slot_enqueuing(worker.tls, object) {
                 VM::VMScanning::scan_object(worker.tls, object, &mut |s: VM::VMSlot| {
                     if let Some(o) = s.load() {
                         if self.in_space(o) {
+                            seen += 1;
+                            let o_addr = o.to_raw_address();
                             let new_o = self.forward::<CAN_BMI2>(o, true);
+                            #[cfg(any(
+                                feature = "newpass_distances",
+                                feature = "oldpass_distances"
+                            ))]
+                            if o_addr > old_addr {
+                                forward += 1;
+                                let addr_d =
+                                    o_addr.as_usize().saturating_sub(old_addr.as_usize());
+                                local_addr_dist[dist_bucket(addr_d)] += 1;
+                                let live_d = new_o
+                                    .to_raw_address()
+                                    .as_usize()
+                                    .saturating_sub(s.as_address().as_usize());
+                                local_live_dist[dist_bucket(live_d)] += 1;
+                            }
+                            #[cfg(not(any(
+                                feature = "newpass_distances",
+                                feature = "oldpass_distances"
+                            )))]
+                            let _ = o_addr;
                             trace!("fixup slot: {} -> {}", o, new_o);
                             s.store(new_o);
                         }
@@ -392,16 +488,62 @@ impl<VM: VMBinding> IBMMCSpace<VM> {
             } else {
                 VM::VMScanning::scan_object_and_trace_edges(worker.tls, object, &mut |o| {
                     if self.in_space(o) {
-                        self.forward::<CAN_BMI2>(o, true)
+                        seen += 1;
+                        let new_o = self.forward::<CAN_BMI2>(o, true);
+                        #[cfg(any(
+                            feature = "newpass_distances",
+                            feature = "oldpass_distances"
+                        ))]
+                        if o.to_raw_address() > old_addr {
+                            forward += 1;
+                            let addr_d = o
+                                .to_raw_address()
+                                .as_usize()
+                                .saturating_sub(old_addr.as_usize());
+                            local_addr_dist[dist_bucket(addr_d)] += 1;
+                            let live_d = new_o
+                                .to_raw_address()
+                                .as_usize()
+                                .saturating_sub(object.to_raw_address().as_usize());
+                            local_live_dist[dist_bucket(live_d)] += 1;
+                        }
+                        new_o
                     } else {
                         o
                     }
                 });
             }
         });
+        #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+        {
+            debug_assert_eq!(
+                obj_idx,
+                old_addrs.len(),
+                "IBMMC fixup object count mismatch with move_objects"
+            );
+            old_addrs.clear();
+            drop(old_addrs);
+        }
+        counters.forward.clone().lock().unwrap().inc_by(forward);
+        counters.seen.clone().lock().unwrap().inc_by(seen);
+        #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
+        {
+            for (local, global) in local_addr_dist.iter().zip(counters.addr_dist.iter()) {
+                if *local > 0 {
+                    global.lock().unwrap().inc_by(*local);
+                }
+            }
+            for (local, global) in local_live_dist.iter().zip(counters.live_dist.iter()) {
+                if *local > 0 {
+                    global.lock().unwrap().inc_by(*local);
+                }
+            }
+        }
     }
 
     fn update_slots<const CAN_BMI2: bool>(&self, slots: &[VM::VMSlot]) {
+        #[cfg(feature = "compaction_phase_stats")]
+        let _phase = crate::util::statistics::phase_profiler::PhaseGuard::enter("update_slots");
         for s in slots {
             if let Some(o) = s.load() {
                 if self.in_space(o) {
@@ -434,17 +576,21 @@ impl<VM: VMBinding> MoveObjects<VM> {
 /// Phase 2 work packet: fix up all references inside compacted live objects.
 pub struct FixUp<VM: VMBinding, const CAN_BMI2: bool> {
     ibm_mc_space: &'static IBMMCSpace<VM>,
+    counters: &'static Counters,
 }
 
 impl<VM: VMBinding, const CAN_BMI2: bool> GCWork<VM> for FixUp<VM, CAN_BMI2> {
     fn do_work(&mut self, worker: &mut GCWorker<VM>, _mmtk: &'static MMTK<VM>) {
-        self.ibm_mc_space.fixup::<CAN_BMI2>(worker);
+        self.ibm_mc_space.fixup::<CAN_BMI2>(worker, self.counters);
     }
 }
 
 impl<VM: VMBinding, const CAN_BMI2: bool> FixUp<VM, CAN_BMI2> {
-    pub fn new(ibm_mc_space: &'static IBMMCSpace<VM>) -> Self {
-        Self { ibm_mc_space }
+    pub fn new(ibm_mc_space: &'static IBMMCSpace<VM>, counters: &'static Counters) -> Self {
+        Self {
+            ibm_mc_space,
+            counters,
+        }
     }
 }
 

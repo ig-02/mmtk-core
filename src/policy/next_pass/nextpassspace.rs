@@ -18,7 +18,6 @@ use crate::util::{Address, ObjectReference};
 use crate::vm::slot::Slot;
 use crate::MMTK;
 use crate::{vm::*, ObjectQueue};
-use atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 pub(crate) const TRACE_KIND_MARK: TraceKind = 0;
@@ -423,15 +422,18 @@ impl<VM: VMBinding> NextPassSpace<VM> {
     #[inline(always)]
     pub fn test_and_mark(object: ObjectReference) -> bool {
         let addr = object.to_raw_address();
-        // Fast TTAS check avoids write invalidation on already-marked objects.
-        if forwarding::MARK_SPEC.load_atomic::<u8>(addr, Ordering::Relaxed) != 0 {
-            return false;
+        // Single-threaded STW GC: non-atomic mark check and set avoid lock-prefixed RMW.
+        unsafe {
+            if forwarding::MARK_SPEC.load::<u8>(addr) != 0 {
+                return false;
+            }
+            forwarding::MARK_SPEC.store::<u8>(addr, 1);
         }
-        forwarding::MARK_SPEC.fetch_or_atomic::<u8>(addr, 1, Ordering::Relaxed) == 0
+        true
     }
 
     pub fn is_marked(object: ObjectReference) -> bool {
-        forwarding::MARK_SPEC.load_atomic::<u8>(object.to_raw_address(), Ordering::SeqCst) == 1
+        unsafe { forwarding::MARK_SPEC.load::<u8>(object.to_raw_address()) == 1 }
     }
 
     #[inline(always)]
@@ -553,8 +555,8 @@ impl<VM: VMBinding> NextPassSpace<VM> {
                 debug_assert_eq!(new_obj.to_raw_address(), new_addr);
 
                 // Resolve any forward references pointing to `obj` and restore `obj`'s header
-                // before reading its size or copying it.
-                VM::VMObjectModel::walk_threading_list(obj, &mut |slot| {
+                // before reading its size or copying it (single-threaded, no status bit needed).
+                VM::VMObjectModel::walk_and_reset_threading_list_single_threaded(obj, &mut |slot| {
                     #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
                     {
                         let dist = new_obj
@@ -565,7 +567,6 @@ impl<VM: VMBinding> NextPassSpace<VM> {
                     }
                     slot.store(new_obj);
                 });
-                VM::VMObjectModel::reset_threading_list(obj);
 
                 let copied_size = VM::VMObjectModel::get_size_when_copied(obj);
                 debug_assert_eq!(copied_size, VM::VMObjectModel::get_current_size(obj));
@@ -617,10 +618,13 @@ impl<VM: VMBinding> NextPassSpace<VM> {
                                         local_addr_dist[dist_bucket(dist)] += 1;
                                     }
                                     trace!("threading {} -> {}", s.as_address(), o);
-                                    let ok = VM::VMObjectModel::push_threading_list(o, s);
+                                    let ok =
+                                        VM::VMObjectModel::push_threading_list_single_threaded(
+                                            o, s,
+                                        );
                                     debug_assert!(
                                         ok,
-                                        "push_threading_list failed for forward ref {} -> {}",
+                                        "push_threading_list_single_threaded failed for forward ref {} -> {}",
                                         old,
                                         o
                                     );

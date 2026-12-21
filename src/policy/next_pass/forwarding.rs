@@ -13,9 +13,8 @@ use crate::util::metadata::side_metadata::spec_defs::{
 use crate::util::metadata::side_metadata::SideMetadataSpec;
 use crate::util::{Address, ObjectReference};
 use crate::vm::VMBinding;
-use atomic::Ordering;
+use std::cell::UnsafeCell;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 /// A block in NextPass is the 256-byte granularity (matching IBM MC)
 /// at which the offset vector records the relocated address of the first live object.
@@ -176,11 +175,14 @@ impl AllocBitmapWriter {
 /// Forwarding metadata for the single-threaded one-pass `NextPass` compactor.
 pub struct ForwardingMetadata<VM: VMBinding> {
     pub(crate) first_address: Address,
-    new_top: AtomicUsize,
-    calculated: AtomicBool,
+    new_top: UnsafeCell<usize>,
+    calculated: UnsafeCell<bool>,
     supports_bmi2: bool,
     vm: PhantomData<VM>,
 }
+
+// SAFETY: NextPass is strictly single-threaded STW GC (accessed by one GC worker at a time).
+unsafe impl<VM: VMBinding> Sync for ForwardingMetadata<VM> {}
 
 impl<VM: VMBinding> ForwardingMetadata<VM> {
     pub fn new(start: Address) -> Self {
@@ -192,8 +194,8 @@ impl<VM: VMBinding> ForwardingMetadata<VM> {
         }}
         ForwardingMetadata {
             first_address: start,
-            new_top: AtomicUsize::new(start.as_usize()),
-            calculated: AtomicBool::new(false),
+            new_top: UnsafeCell::new(start.as_usize()),
+            calculated: UnsafeCell::new(false),
             supports_bmi2,
             vm: PhantomData,
         }
@@ -204,16 +206,18 @@ impl<VM: VMBinding> ForwardingMetadata<VM> {
     }
 
     pub fn has_calculated_forwarding_addresses(&self) -> bool {
-        self.calculated.load(Ordering::Relaxed)
+        unsafe { *self.calculated.get() }
     }
 
     #[allow(dead_code)]
     pub fn new_top(&self) -> Address {
-        unsafe { Address::from_usize(self.new_top.load(Ordering::Relaxed)) }
+        unsafe { Address::from_usize(*self.new_top.get()) }
     }
 
     pub fn release(&self) {
-        self.calculated.store(false, Ordering::Relaxed);
+        unsafe {
+            *self.calculated.get() = false;
+        }
     }
 
     /// Run single-pass compaction across `[first_address, pr.cursor())`.
@@ -235,7 +239,9 @@ impl<VM: VMBinding> ForwardingMetadata<VM> {
         let end = pr.cursor();
         // Set `calculated` before scanning so `forward()` can be called for backward references
         // during `after_move` and for deferred far references at the end of the pass.
-        self.calculated.store(true, Ordering::Relaxed);
+        unsafe {
+            *self.calculated.get() = true;
+        }
 
         let new_top = if end <= start {
             start
@@ -258,7 +264,9 @@ impl<VM: VMBinding> ForwardingMetadata<VM> {
                 let first_block = Block::from_aligned_address(start);
                 let last_block = Block::from_aligned_address(end);
                 let mut to = start;
-                self.new_top.store(to.as_usize(), Ordering::Relaxed);
+                unsafe {
+                    *self.new_top.get() = to.as_usize();
+                }
                 for block in RegionIterator::<Block>::new(first_block, last_block) {
                     let block_start = block.start();
                     let mut is_first = true;
@@ -270,16 +278,17 @@ impl<VM: VMBinding> ForwardingMetadata<VM> {
                             let (new_obj, next_to) = move_obj(obj);
                             to = next_to;
                             let new_addr = new_obj.to_raw_address();
-                            if is_first {
-                                OFFSET_VECTOR_SPEC.store_atomic::<usize>(
-                                    block_start,
-                                    new_addr.as_usize(),
-                                    Ordering::Relaxed,
-                                );
-                                is_first = false;
+                            unsafe {
+                                if is_first {
+                                    OFFSET_VECTOR_SPEC.store::<usize>(
+                                        block_start,
+                                        new_addr.as_usize(),
+                                    );
+                                    is_first = false;
+                                }
+                                ALLOC_SPEC.store::<u8>(new_addr, 1);
+                                *self.new_top.get() = to.as_usize();
                             }
-                            ALLOC_SPEC.store_atomic::<u8>(new_addr, 1, Ordering::Relaxed);
-                            self.new_top.store(to.as_usize(), Ordering::Relaxed);
                             after_move(new_obj, obj);
                         },
                     );
@@ -288,7 +297,9 @@ impl<VM: VMBinding> ForwardingMetadata<VM> {
             }
         };
 
-        self.new_top.store(new_top.as_usize(), Ordering::Relaxed);
+        unsafe {
+            *self.new_top.get() = new_top.as_usize();
+        }
         new_top
     }
 
@@ -296,7 +307,7 @@ impl<VM: VMBinding> ForwardingMetadata<VM> {
     #[inline(always)]
     pub fn forward<const CAN_BMI2: bool>(&self, address: Address) -> Address {
         debug_assert!(
-            self.calculated.load(Ordering::Relaxed),
+            unsafe { *self.calculated.get() },
             "forward() should only be called during/after compaction"
         );
         #[cfg(all(target_pointer_width = "64", not(feature = "extreme_assertions")))]
@@ -339,9 +350,7 @@ impl<VM: VMBinding> ForwardingMetadata<VM> {
             ordinal += 1;
         });
         let first_moved = unsafe {
-            Address::from_usize(
-                OFFSET_VECTOR_SPEC.load_atomic::<usize>(block.start(), Ordering::Relaxed),
-            )
+            Address::from_usize(OFFSET_VECTOR_SPEC.load::<usize>(block.start()))
         };
         if ordinal == 0 {
             return first_moved;

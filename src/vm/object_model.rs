@@ -480,8 +480,18 @@ pub trait ObjectModel<VM: VMBinding> {
     fn push_threading_list(_object: ObjectReference, _slot: VM::VMSlot) -> bool {
         unimplemented!();
     }
+    fn push_threading_list_single_threaded(object: ObjectReference, slot: VM::VMSlot) -> bool {
+        Self::push_threading_list(object, slot)
+    }
     fn walk_threading_list(_object: ObjectReference, _f: &mut impl FnMut(VM::VMSlot)) {
         unimplemented!();
+    }
+    fn walk_and_reset_threading_list_single_threaded(
+        object: ObjectReference,
+        f: &mut impl FnMut(VM::VMSlot),
+    ) {
+        Self::walk_threading_list(object, f);
+        Self::reset_threading_list(object);
     }
     fn finalise_threading_list(_object: ObjectReference) {
         unimplemented!();

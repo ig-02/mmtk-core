@@ -1,8 +1,7 @@
-use crate::util::linear_scan::Region;
-use crate::util::metadata::side_metadata::SideMetadataSpec;
 use crate::util::metadata::side_metadata::spec_defs::{
     COMPRESSOR_MARK, IBM_MC_ALLOC, IBM_MC_OFFSET_VECTOR,
 };
+use crate::util::metadata::side_metadata::SideMetadataSpec;
 use crate::util::Address;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -16,6 +15,7 @@ pub const PLAN_NEW_PASS: u32 = 1;
 pub const PLAN_NEXT_PASS: u32 = 2;
 
 const HEADER_BYTES: usize = 128;
+const BLOCK_BYTES: u32 = 256;
 
 #[derive(Clone)]
 struct SnapshotConfig {
@@ -121,19 +121,6 @@ pub fn scan_marked_addrs(start: Address, end: Address, mut f: impl FnMut(Address
     });
 }
 
-/// Keep a tiny dummy helper for Block::BYTES consistency check.
-#[derive(Copy, Clone)]
-struct Block256;
-impl Region for Block256 {
-    const LOG_BYTES: usize = 8;
-    fn from_aligned_address(_address: Address) -> Self {
-        Self
-    }
-    fn start(&self) -> Address {
-        Address::ZERO
-    }
-}
-
 fn write_snapshot(
     out_path: &str,
     gc_index: u64,
@@ -170,7 +157,7 @@ fn write_snapshot(
     header[80..88].copy_from_slice(&(meta.side_buf_cap as u64).to_le_bytes());
     header[88..96].copy_from_slice(&num_objects.to_le_bytes());
     header[96..104].copy_from_slice(&num_edges.to_le_bytes());
-    header[104..108].copy_from_slice(&(Block256::BYTES as u32).to_le_bytes());
+    header[104..108].copy_from_slice(&BLOCK_BYTES.to_le_bytes());
     // bytes 108..128 reserved (0)
     w.write_all(&header)?;
 

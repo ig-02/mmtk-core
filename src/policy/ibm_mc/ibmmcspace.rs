@@ -18,7 +18,6 @@ use crate::util::{Address, ObjectReference};
 use crate::vm::slot::Slot;
 use crate::MMTK;
 use crate::{vm::*, ObjectQueue};
-use atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 pub(crate) const TRACE_KIND_MARK: TraceKind = 0;
@@ -291,15 +290,18 @@ impl<VM: VMBinding> IBMMCSpace<VM> {
     #[inline(always)]
     pub fn test_and_mark(object: ObjectReference) -> bool {
         let addr = object.to_raw_address();
-        // Fast TTAS check avoids write invalidation on already-marked objects.
-        if forwarding::MARK_SPEC.load_atomic::<u8>(addr, Ordering::Relaxed) != 0 {
-            return false;
+        // Single-threaded STW GC: non-atomic mark check and set avoid lock-prefixed RMW.
+        unsafe {
+            if forwarding::MARK_SPEC.load::<u8>(addr) != 0 {
+                return false;
+            }
+            forwarding::MARK_SPEC.store::<u8>(addr, 1);
         }
-        forwarding::MARK_SPEC.fetch_or_atomic::<u8>(addr, 1, Ordering::Relaxed) == 0
+        true
     }
 
     pub fn is_marked(object: ObjectReference) -> bool {
-        forwarding::MARK_SPEC.load_atomic::<u8>(object.to_raw_address(), Ordering::SeqCst) == 1
+        unsafe { forwarding::MARK_SPEC.load::<u8>(object.to_raw_address()) == 1 }
     }
 
     #[inline(always)]

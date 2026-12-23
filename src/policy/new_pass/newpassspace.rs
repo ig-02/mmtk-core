@@ -370,6 +370,54 @@ impl<VM: VMBinding> NewPassSpace<VM> {
     pub fn compact<const CAN_BMI2: bool>(&self, worker: &mut GCWorker<VM>, counters: &Counters) {
         #[cfg(feature = "compaction_phase_stats")]
         let _phase = crate::util::statistics::phase_profiler::PhaseGuard::enter("compact");
+        #[cfg(feature = "gc_cache_snapshot")]
+        {
+            let start = self.forwarding.first_address;
+            let end = self.pr.cursor();
+            crate::util::statistics::cache_snapshot::maybe_capture_snapshot(
+                crate::util::statistics::cache_snapshot::SnapshotMeta {
+                    plan_id: crate::util::statistics::cache_snapshot::PLAN_NEW_PASS,
+                    space_start: start,
+                    space_end: end,
+                    side_buf_base: 0,
+                    far_dist_bytes: 0,
+                    side_buf_cap: 0,
+                },
+                || {
+                    let mut objs = Vec::new();
+                    if end > start {
+                        crate::util::statistics::cache_snapshot::scan_marked_addrs(
+                            start,
+                            end,
+                            |addr| {
+                                let obj = ObjectReference::from_raw_address(addr).unwrap();
+                                let size = VM::VMObjectModel::get_size_when_copied(obj) as u32;
+                                let align = VM::VMObjectModel::get_align_when_copied(obj) as u16;
+                                let align_offset =
+                                    VM::VMObjectModel::get_align_offset_when_copied(obj) as i16;
+                                let mut edges = Vec::new();
+                                VM::VMScanning::scan_object(worker.tls, obj, &mut |s: VM::VMSlot| {
+                                    if let Some(o) = s.load() {
+                                        if self.in_space(o) {
+                                            let off = s.as_address().as_usize().wrapping_sub(addr.as_usize()) as u32;
+                                            edges.push((off, o.to_raw_address().as_usize() as u64));
+                                        }
+                                    }
+                                });
+                                objs.push(crate::util::statistics::cache_snapshot::SnapshotObject {
+                                    old_addr: addr.as_usize() as u64,
+                                    size,
+                                    align,
+                                    align_offset,
+                                    edges,
+                                });
+                            },
+                        );
+                    }
+                    objs
+                },
+            );
+        }
         #[cfg(feature = "vo_bit")]
         {
             let start = self.forwarding.first_address;

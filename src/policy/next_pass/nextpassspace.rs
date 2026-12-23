@@ -97,8 +97,15 @@ impl<S> FarRefSideBuffer<S> {
 
     #[inline(always)]
     fn try_push(&mut self, slot: S) -> bool {
-        if self.slots.len() < self.capacity {
-            self.slots.push(slot);
+        let len = self.slots.len();
+        if len < self.capacity {
+            debug_assert!(len < self.slots.capacity());
+            // SAFETY: `new()` allocates at least `capacity` elements and nothing shrinks `slots`,
+            // so `len < self.capacity <= self.slots.capacity()`.
+            unsafe {
+                self.slots.as_mut_ptr().add(len).write(slot);
+                self.slots.set_len(len + 1);
+            }
             true
         } else {
             false
@@ -537,6 +544,57 @@ impl<VM: VMBinding> NextPassSpace<VM> {
         let mut deferred_overflow: u64 = 0;
         let mut side_buf = self.side_buffer.lock().unwrap();
         side_buf.clear();
+        #[cfg(feature = "gc_cache_snapshot")]
+        {
+            let start = self.forwarding.first_address;
+            let end = self.pr.cursor();
+            let side_buf_base = side_buf.slots.as_ptr() as usize;
+            let side_buf_cap = side_buf.capacity;
+            let far_dist_bytes = self.far_dist_bytes;
+            crate::util::statistics::cache_snapshot::maybe_capture_snapshot(
+                crate::util::statistics::cache_snapshot::SnapshotMeta {
+                    plan_id: crate::util::statistics::cache_snapshot::PLAN_NEXT_PASS,
+                    space_start: start,
+                    space_end: end,
+                    side_buf_base,
+                    far_dist_bytes,
+                    side_buf_cap,
+                },
+                || {
+                    let mut objs = Vec::new();
+                    if end > start {
+                        crate::util::statistics::cache_snapshot::scan_marked_addrs(
+                            start,
+                            end,
+                            |addr| {
+                                let obj = ObjectReference::from_raw_address(addr).unwrap();
+                                let size = VM::VMObjectModel::get_size_when_copied(obj) as u32;
+                                let align = VM::VMObjectModel::get_align_when_copied(obj) as u16;
+                                let align_offset =
+                                    VM::VMObjectModel::get_align_offset_when_copied(obj) as i16;
+                                let mut edges = Vec::new();
+                                VM::VMScanning::scan_object(worker.tls, obj, &mut |s: VM::VMSlot| {
+                                    if let Some(o) = s.load() {
+                                        if self.in_space(o) {
+                                            let off = s.as_address().as_usize().wrapping_sub(addr.as_usize()) as u32;
+                                            edges.push((off, o.to_raw_address().as_usize() as u64));
+                                        }
+                                    }
+                                });
+                                objs.push(crate::util::statistics::cache_snapshot::SnapshotObject {
+                                    old_addr: addr.as_usize() as u64,
+                                    size,
+                                    align,
+                                    align_offset,
+                                    edges,
+                                });
+                            },
+                        );
+                    }
+                    objs
+                },
+            );
+        }
         #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
         let mut local_addr_dist = [0u64; NUM_DIST_BUCKETS];
         #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
@@ -597,38 +655,38 @@ impl<VM: VMBinding> NextPassSpace<VM> {
                             let old_addr = old.to_raw_address();
                             if o_addr > old_addr {
                                 let dist = o_addr.as_usize() - old_addr.as_usize();
-                                if dist >= self.far_dist_bytes && side_buf.try_push(s) {
-                                    deferred += 1;
-                                    trace!(
-                                        "far-deferred {} -> {} (dist={})",
-                                        s.as_address(),
-                                        o,
-                                        dist
-                                    );
-                                } else {
-                                    if dist >= self.far_dist_bytes {
-                                        deferred_overflow += 1;
-                                    }
-                                    threaded += 1;
-                                    #[cfg(any(
-                                        feature = "newpass_distances",
-                                        feature = "oldpass_distances"
-                                    ))]
-                                    {
-                                        local_addr_dist[dist_bucket(dist)] += 1;
-                                    }
-                                    trace!("threading {} -> {}", s.as_address(), o);
-                                    let ok =
-                                        VM::VMObjectModel::push_threading_list_single_threaded(
-                                            o, s,
+                                if dist >= self.far_dist_bytes {
+                                    if side_buf.try_push(s) {
+                                        deferred += 1;
+                                        trace!(
+                                            "far-deferred {} -> {} (dist={})",
+                                            s.as_address(),
+                                            o,
+                                            dist
                                         );
-                                    debug_assert!(
-                                        ok,
-                                        "push_threading_list_single_threaded failed for forward ref {} -> {}",
-                                        old,
-                                        o
-                                    );
+                                        return;
+                                    }
+                                    deferred_overflow += 1;
                                 }
+                                threaded += 1;
+                                #[cfg(any(
+                                    feature = "newpass_distances",
+                                    feature = "oldpass_distances"
+                                ))]
+                                {
+                                    local_addr_dist[dist_bucket(dist)] += 1;
+                                }
+                                trace!("threading {} -> {}", s.as_address(), o);
+                                let ok =
+                                    VM::VMObjectModel::push_threading_list_single_threaded(
+                                        o, s,
+                                    );
+                                debug_assert!(
+                                    ok,
+                                    "push_threading_list_single_threaded failed for forward ref {} -> {}",
+                                    old,
+                                    o
+                                );
                             } else if o_addr == old_addr {
                                 trace!("self-ref fixup {} -> {}", o, new_obj);
                                 s.store(new_obj);
@@ -683,14 +741,33 @@ impl<VM: VMBinding> NextPassSpace<VM> {
         self.pr.reset_cursor(new_top);
     }
 
-    #[inline(never)]
+    #[cfg_attr(feature = "compaction_phase_stats", inline(never))]
     fn resolve_side_buffer<const CAN_BMI2: bool>(&self, slots: &[VM::VMSlot]) {
         for &s in slots {
-            if let Some(o) = s.load() {
-                let new_o = self.forward::<CAN_BMI2>(o, true);
-                trace!("far-deferred fixup {} : {} -> {}", s.as_address(), o, new_o);
-                s.store(new_o);
-            }
+            // SAFETY: Only non-null in-space forward-reference slots are pushed into `side_buffer`,
+            // and because deferred slots are neither threaded nor overwritten before this pass,
+            // every slot still holds a valid non-null in-space object reference whose forwarded
+            // address is non-null.
+            let loaded = s.load();
+            debug_assert!(loaded.is_some(), "deferred slot {:x} is null", s.as_address());
+            let o = unsafe { loaded.unwrap_unchecked() };
+            debug_assert!(
+                self.in_space(o),
+                "deferred slot {:x} holds out-of-space ref {:x}",
+                s.as_address(),
+                o
+            );
+            let new_addr = self.forwarding.forward::<CAN_BMI2>(o.to_raw_address());
+            debug_assert!(!new_addr.is_zero(), "forwarded address is zero for {:x}", o);
+            let new_o = unsafe { ObjectReference::from_raw_address_unchecked(new_addr) };
+            #[cfg(feature = "vo_bit")]
+            debug_assert!(
+                crate::util::metadata::vo_bit::is_vo_bit_set(new_o),
+                "{:x}: VO bit not set",
+                new_o
+            );
+            trace!("far-deferred fixup {} : {} -> {}", s.as_address(), o, new_o);
+            s.store(new_o);
         }
     }
 

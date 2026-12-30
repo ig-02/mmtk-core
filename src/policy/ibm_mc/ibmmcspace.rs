@@ -288,20 +288,55 @@ impl<VM: VMBinding> IBMMCSpace<VM> {
     }
 
     #[inline(always)]
+    pub(crate) fn fast_address_in_space(&self, addr: Address) -> bool {
+        addr.as_usize().wrapping_sub(self.common.start.as_usize()) < self.common.extent
+    }
+
+    #[inline(always)]
+    pub(crate) fn fast_in_space(&self, object: ObjectReference) -> bool {
+        self.fast_address_in_space(object.to_raw_address())
+    }
+
+    #[inline(always)]
     pub fn test_and_mark(object: ObjectReference) -> bool {
         let addr = object.to_raw_address();
         // Single-threaded STW GC: non-atomic mark check and set avoid lock-prefixed RMW.
+        #[cfg(all(target_pointer_width = "64", not(feature = "extreme_assertions")))]
+        unsafe {
+            let meta_addr =
+                forwarding::MARK_SPEC.get_absolute_offset() + (addr.as_usize() >> 6);
+            let mask = 1u8 << ((addr.as_usize() >> 3) & 7);
+            let byte = meta_addr.load::<u8>();
+            if (byte & mask) != 0 {
+                return false;
+            }
+            meta_addr.store::<u8>(byte | mask);
+            true
+        }
+        #[cfg(any(not(target_pointer_width = "64"), feature = "extreme_assertions"))]
         unsafe {
             if forwarding::MARK_SPEC.load::<u8>(addr) != 0 {
                 return false;
             }
             forwarding::MARK_SPEC.store::<u8>(addr, 1);
+            true
         }
-        true
     }
 
+    #[inline(always)]
     pub fn is_marked(object: ObjectReference) -> bool {
-        unsafe { forwarding::MARK_SPEC.load::<u8>(object.to_raw_address()) == 1 }
+        let addr = object.to_raw_address();
+        #[cfg(all(target_pointer_width = "64", not(feature = "extreme_assertions")))]
+        unsafe {
+            let meta_addr =
+                forwarding::MARK_SPEC.get_absolute_offset() + (addr.as_usize() >> 6);
+            let mask = 1u8 << ((addr.as_usize() >> 3) & 7);
+            (meta_addr.load::<u8>() & mask) != 0
+        }
+        #[cfg(any(not(target_pointer_width = "64"), feature = "extreme_assertions"))]
+        unsafe {
+            forwarding::MARK_SPEC.load::<u8>(addr) == 1
+        }
     }
 
     #[inline(always)]
@@ -412,7 +447,7 @@ impl<VM: VMBinding> IBMMCSpace<VM> {
                 if new_obj != obj {
                     trace!("copy from {} to {}", obj, new_obj);
                     let end_of_new_object =
-                        VM::VMObjectModel::copy_to(obj, new_obj, Address::ZERO);
+                        VM::VMObjectModel::copy_to_known_size(obj, new_obj, copied_size, Address::ZERO);
                     debug_assert_eq!(end_of_new_object, new_addr + copied_size);
                 }
 
@@ -430,6 +465,24 @@ impl<VM: VMBinding> IBMMCSpace<VM> {
     /// Phase 2 (Fixup Phase): scan all live relocated objects via `ALLOC_SPEC` and update
     /// every in-space reference using the mark bitmap, offset vector, and alloc bitmap.
     pub fn fixup<const CAN_BMI2: bool>(&self, worker: &mut GCWorker<VM>, counters: &Counters) {
+        #[cfg(target_arch = "x86_64")]
+        if CAN_BMI2 {
+            unsafe {
+                self.fixup_bmi2(worker, counters);
+            }
+            return;
+        }
+        self.fixup_impl::<CAN_BMI2>(worker, counters);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "bmi2,popcnt")]
+    unsafe fn fixup_bmi2(&self, worker: &mut GCWorker<VM>, counters: &Counters) {
+        self.fixup_impl::<true>(worker, counters);
+    }
+
+    #[inline(always)]
+    fn fixup_impl<const CAN_BMI2: bool>(&self, worker: &mut GCWorker<VM>, counters: &Counters) {
         #[cfg(feature = "compaction_phase_stats")]
         let _phase = crate::util::statistics::phase_profiler::PhaseGuard::enter("fixup");
         let start = self.forwarding.first_address;
@@ -437,8 +490,14 @@ impl<VM: VMBinding> IBMMCSpace<VM> {
         if end <= start {
             return;
         }
+        let space_start = self.common.start.as_usize();
+        let space_extent = self.common.extent;
+        let first_moved_addr = self.forwarding.first_moved_addr();
         let mut seen: u64 = 0;
+        #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
         let mut forward: u64 = 0;
+        #[cfg(not(any(feature = "newpass_distances", feature = "oldpass_distances")))]
+        let forward: u64 = 0;
         #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
         let mut local_addr_dist = [0u64; NUM_DIST_BUCKETS];
         #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
@@ -458,10 +517,38 @@ impl<VM: VMBinding> IBMMCSpace<VM> {
             if VM::VMScanning::support_slot_enqueuing(worker.tls, object) {
                 VM::VMScanning::scan_object(worker.tls, object, &mut |s: VM::VMSlot| {
                     if let Some(o) = s.load() {
-                        if self.in_space(o) {
+                        let o_addr = o.to_raw_address();
+                        if o_addr.as_usize().wrapping_sub(space_start) < space_extent {
                             seen += 1;
-                            let o_addr = o.to_raw_address();
-                            let new_o = self.forward::<CAN_BMI2>(o, true);
+                            if o_addr < first_moved_addr {
+                                #[cfg(any(
+                                    feature = "newpass_distances",
+                                    feature = "oldpass_distances"
+                                ))]
+                                if o_addr > old_addr {
+                                    forward += 1;
+                                    let addr_d =
+                                        o_addr.as_usize().saturating_sub(old_addr.as_usize());
+                                    local_addr_dist[dist_bucket(addr_d)] += 1;
+                                    let live_d = o_addr
+                                        .as_usize()
+                                        .saturating_sub(s.as_address().as_usize());
+                                    local_live_dist[dist_bucket(live_d)] += 1;
+                                }
+                                return;
+                            }
+                            let new_addr = unsafe {
+                                self.forwarding.forward_unchecked::<CAN_BMI2>(o_addr)
+                            };
+                            let new_o = unsafe {
+                                ObjectReference::from_raw_address_unchecked(new_addr)
+                            };
+                            #[cfg(feature = "vo_bit")]
+                            debug_assert!(
+                                crate::util::metadata::vo_bit::is_vo_bit_set(new_o),
+                                "{:x}: VO bit not set",
+                                new_o
+                            );
                             #[cfg(any(
                                 feature = "newpass_distances",
                                 feature = "oldpass_distances"
@@ -477,31 +564,53 @@ impl<VM: VMBinding> IBMMCSpace<VM> {
                                     .saturating_sub(s.as_address().as_usize());
                                 local_live_dist[dist_bucket(live_d)] += 1;
                             }
-                            #[cfg(not(any(
-                                feature = "newpass_distances",
-                                feature = "oldpass_distances"
-                            )))]
-                            let _ = o_addr;
                             trace!("fixup slot: {} -> {}", o, new_o);
                             s.store(new_o);
                         }
                     }
                 });
             } else {
-                VM::VMScanning::scan_object_and_trace_edges(worker.tls, object, &mut |o| {
-                    if self.in_space(o) {
+                VM::VMScanning::scan_object_and_trace_edges(
+                    worker.tls,
+                    object,
+                    &mut |o: ObjectReference| {
+                    let o_addr = o.to_raw_address();
+                    if o_addr.as_usize().wrapping_sub(space_start) < space_extent {
                         seen += 1;
-                        let new_o = self.forward::<CAN_BMI2>(o, true);
+                        if o_addr < first_moved_addr {
+                            #[cfg(any(
+                                feature = "newpass_distances",
+                                feature = "oldpass_distances"
+                            ))]
+                            if o_addr > old_addr {
+                                forward += 1;
+                                let addr_d =
+                                    o_addr.as_usize().saturating_sub(old_addr.as_usize());
+                                local_addr_dist[dist_bucket(addr_d)] += 1;
+                                let live_d = o_addr
+                                    .as_usize()
+                                    .saturating_sub(object.to_raw_address().as_usize());
+                                local_live_dist[dist_bucket(live_d)] += 1;
+                            }
+                            return o;
+                        }
+                        let new_addr =
+                            unsafe { self.forwarding.forward_unchecked::<CAN_BMI2>(o_addr) };
+                        let new_o =
+                            unsafe { ObjectReference::from_raw_address_unchecked(new_addr) };
+                        #[cfg(feature = "vo_bit")]
+                        debug_assert!(
+                            crate::util::metadata::vo_bit::is_vo_bit_set(new_o),
+                            "{:x}: VO bit not set",
+                            new_o
+                        );
                         #[cfg(any(
                             feature = "newpass_distances",
                             feature = "oldpass_distances"
                         ))]
-                        if o.to_raw_address() > old_addr {
+                        if o_addr > old_addr {
                             forward += 1;
-                            let addr_d = o
-                                .to_raw_address()
-                                .as_usize()
-                                .saturating_sub(old_addr.as_usize());
+                            let addr_d = o_addr.as_usize().saturating_sub(old_addr.as_usize());
                             local_addr_dist[dist_bucket(addr_d)] += 1;
                             let live_d = new_o
                                 .to_raw_address()
@@ -544,12 +653,45 @@ impl<VM: VMBinding> IBMMCSpace<VM> {
     }
 
     fn update_slots<const CAN_BMI2: bool>(&self, slots: &[VM::VMSlot]) {
+        #[cfg(target_arch = "x86_64")]
+        if CAN_BMI2 {
+            unsafe {
+                self.update_slots_bmi2(slots);
+            }
+            return;
+        }
+        self.update_slots_impl::<CAN_BMI2>(slots);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "bmi2,popcnt")]
+    unsafe fn update_slots_bmi2(&self, slots: &[VM::VMSlot]) {
+        self.update_slots_impl::<true>(slots);
+    }
+
+    #[inline(always)]
+    fn update_slots_impl<const CAN_BMI2: bool>(&self, slots: &[VM::VMSlot]) {
         #[cfg(feature = "compaction_phase_stats")]
         let _phase = crate::util::statistics::phase_profiler::PhaseGuard::enter("update_slots");
+        let space_start = self.common.start.as_usize();
+        let space_extent = self.common.extent;
+        let first_moved_addr = self.forwarding.first_moved_addr();
         for s in slots {
             if let Some(o) = s.load() {
-                if self.in_space(o) {
-                    let new_o = self.forward::<CAN_BMI2>(o, true);
+                let o_addr = o.to_raw_address();
+                if o_addr.as_usize().wrapping_sub(space_start) < space_extent
+                    && o_addr >= first_moved_addr
+                {
+                    let new_addr =
+                        unsafe { self.forwarding.forward_unchecked::<CAN_BMI2>(o_addr) };
+                    let new_o =
+                        unsafe { ObjectReference::from_raw_address_unchecked(new_addr) };
+                    #[cfg(feature = "vo_bit")]
+                    debug_assert!(
+                        crate::util::metadata::vo_bit::is_vo_bit_set(new_o),
+                        "{:x}: VO bit not set",
+                        new_o
+                    );
                     trace!("forwarding remset {} -> {}", o, new_o);
                     s.store(new_o);
                 }

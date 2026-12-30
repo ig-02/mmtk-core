@@ -115,6 +115,21 @@ fn offset_meta_addr(base: Address, block_start: Address) -> Address {
     base + (block_start.as_usize() >> LOG_DATA_TO_OFFSET_META_BYTE_SHIFT)
 }
 
+#[cfg(all(target_pointer_width = "64", not(feature = "extreme_assertions")))]
+#[inline(always)]
+unsafe fn zero_bitmap_gap(gap_start: Address, gap_bytes: usize) {
+    if gap_bytes <= 4 * BYTES_IN_ADDRESS {
+        let mut p = gap_start;
+        let end = gap_start + gap_bytes;
+        while p < end {
+            p.store::<usize>(0);
+            p += BYTES_IN_ADDRESS;
+        }
+    } else {
+        std::ptr::write_bytes(gap_start.to_mut_ptr::<u8>(), 0, gap_bytes);
+    }
+}
+
 /// On-the-fly writer for `ALLOC_SPEC` during the single-threaded one-pass compaction.
 ///
 /// Unlike IBM MC's two-phase compaction, one-pass compaction resolves backward references
@@ -131,11 +146,13 @@ struct AllocBitmapWriter {
 #[cfg(all(target_pointer_width = "64", not(feature = "extreme_assertions")))]
 impl AllocBitmapWriter {
     #[inline]
-    fn new(alloc_base: Address, first_address: Address) -> Self {
+    unsafe fn new(alloc_base: Address, first_address: Address) -> Self {
         debug_assert!(first_address.is_aligned_to(BYTES_PER_BITMAP_WORD));
+        let cur_word_meta_addr = bit_meta_word_addr(alloc_base, first_address);
+        cur_word_meta_addr.store::<usize>(0);
         Self {
             alloc_base,
-            cur_word_meta_addr: bit_meta_word_addr(alloc_base, first_address),
+            cur_word_meta_addr,
             cur_word: 0,
         }
     }
@@ -145,10 +162,9 @@ impl AllocBitmapWriter {
         let target_meta_addr = bit_meta_word_addr(self.alloc_base, addr);
         let bit = ((addr.as_usize() >> (LOG_BYTES_IN_WORD as usize)) & (BITS_IN_ADDRESS - 1)) as u32;
         if target_meta_addr != self.cur_word_meta_addr {
-            self.cur_word_meta_addr.store::<usize>(self.cur_word);
             let gap_start = self.cur_word_meta_addr + BYTES_IN_ADDRESS;
             if target_meta_addr > gap_start {
-                std::ptr::write_bytes(gap_start.to_mut_ptr::<u8>(), 0, target_meta_addr - gap_start);
+                zero_bitmap_gap(gap_start, target_meta_addr - gap_start);
             }
             self.cur_word_meta_addr = target_meta_addr;
             self.cur_word = 0;
@@ -167,7 +183,7 @@ impl AllocBitmapWriter {
         let gap_start = self.cur_word_meta_addr + BYTES_IN_ADDRESS;
         if last_word_meta_addr >= gap_start {
             let zero_bytes = (last_word_meta_addr - gap_start) + BYTES_IN_ADDRESS;
-            std::ptr::write_bytes(gap_start.to_mut_ptr::<u8>(), 0, zero_bytes);
+            zero_bitmap_gap(gap_start, zero_bytes);
         }
     }
 }
@@ -176,6 +192,7 @@ impl AllocBitmapWriter {
 pub struct ForwardingMetadata<VM: VMBinding> {
     pub(crate) first_address: Address,
     new_top: UnsafeCell<usize>,
+    first_moved_addr: UnsafeCell<usize>,
     calculated: UnsafeCell<bool>,
     supports_bmi2: bool,
     vm: PhantomData<VM>,
@@ -195,6 +212,7 @@ impl<VM: VMBinding> ForwardingMetadata<VM> {
         ForwardingMetadata {
             first_address: start,
             new_top: UnsafeCell::new(start.as_usize()),
+            first_moved_addr: UnsafeCell::new(usize::MAX),
             calculated: UnsafeCell::new(false),
             supports_bmi2,
             vm: PhantomData,
@@ -214,9 +232,15 @@ impl<VM: VMBinding> ForwardingMetadata<VM> {
         unsafe { Address::from_usize(*self.new_top.get()) }
     }
 
+    #[inline(always)]
+    pub fn first_moved_addr(&self) -> Address {
+        unsafe { Address::from_usize(*self.first_moved_addr.get()) }
+    }
+
     pub fn release(&self) {
         unsafe {
             *self.calculated.get() = false;
+            *self.first_moved_addr.get() = usize::MAX;
         }
     }
 
@@ -240,6 +264,7 @@ impl<VM: VMBinding> ForwardingMetadata<VM> {
         // Set `calculated` before scanning so `forward()` can be called for backward references
         // during `after_move`.
         unsafe {
+            *self.first_moved_addr.get() = usize::MAX;
             *self.calculated.get() = true;
         }
 
@@ -254,6 +279,7 @@ impl<VM: VMBinding> ForwardingMetadata<VM> {
                     OFFSET_VECTOR_SPEC.get_absolute_offset(),
                     start,
                     end,
+                    &mut *self.first_moved_addr.get(),
                     move_obj,
                     after_move,
                 )
@@ -278,6 +304,9 @@ impl<VM: VMBinding> ForwardingMetadata<VM> {
                             to = next_to;
                             let new_addr = new_obj.to_raw_address();
                             unsafe {
+                                if new_obj != obj && *self.first_moved_addr.get() == usize::MAX {
+                                    *self.first_moved_addr.get() = addr.as_usize();
+                                }
                                 if is_first {
                                     OFFSET_VECTOR_SPEC.store::<usize>(
                                         block.start(),
@@ -300,6 +329,34 @@ impl<VM: VMBinding> ForwardingMetadata<VM> {
             *self.new_top.get() = new_top.as_usize();
         }
         new_top
+    }
+
+    /// Compute the post-compaction address for an object whose pre-compaction address is `address`.
+    ///
+    /// # Safety
+    ///
+    /// When `CAN_BMI2` is `true` on `x86_64`, the caller must execute inside a function with
+    /// `#[target_feature(enable = "bmi2,popcnt")]`.
+    #[inline(always)]
+    pub unsafe fn forward_unchecked<const CAN_BMI2: bool>(&self, address: Address) -> Address {
+        debug_assert!(
+            *self.calculated.get(),
+            "forward_unchecked() should only be called during/after compaction"
+        );
+        #[cfg(all(target_pointer_width = "64", not(feature = "extreme_assertions")))]
+        {
+            forward_fast::<CAN_BMI2>(
+                MARK_SPEC.get_absolute_offset(),
+                ALLOC_SPEC.get_absolute_offset(),
+                OFFSET_VECTOR_SPEC.get_absolute_offset(),
+                address,
+            )
+        }
+        #[cfg(any(not(target_pointer_width = "64"), feature = "extreme_assertions"))]
+        {
+            let _ = CAN_BMI2;
+            self.forward_fallback(address)
+        }
     }
 
     /// Compute the post-compaction address for an object whose pre-compaction address is `address`.
@@ -394,6 +451,7 @@ unsafe fn compact_fast_impl(
     offset_base: Address,
     start: Address,
     end: Address,
+    first_moved: &mut usize,
     move_obj: &mut impl FnMut(ObjectReference) -> (ObjectReference, Address),
     after_move: &mut impl FnMut(ObjectReference, ObjectReference),
 ) -> Address {
@@ -414,6 +472,7 @@ unsafe fn compact_fast_impl(
                     low,
                     offset_base,
                     &mut alloc_writer,
+                    first_moved,
                     move_obj,
                     after_move,
                 );
@@ -428,6 +487,7 @@ unsafe fn compact_fast_impl(
                         high,
                         offset_base,
                         &mut alloc_writer,
+                        first_moved,
                         move_obj,
                         after_move,
                     );
@@ -448,6 +508,7 @@ unsafe fn process_block_marks(
     mut bits: u32,
     offset_base: Address,
     alloc_writer: &mut AllocBitmapWriter,
+    first_moved: &mut usize,
     move_obj: &mut impl FnMut(ObjectReference) -> (ObjectReference, Address),
     after_move: &mut impl FnMut(ObjectReference, ObjectReference),
 ) -> Address {
@@ -458,6 +519,9 @@ unsafe fn process_block_marks(
     let first_obj = ObjectReference::from_raw_address_unchecked(first_obj_addr);
     let (new_first_obj, mut to) = move_obj(first_obj);
     let new_first_addr = new_first_obj.to_raw_address();
+    if new_first_obj != first_obj && *first_moved == usize::MAX {
+        *first_moved = first_obj_addr.as_usize();
+    }
     offset_meta_addr(offset_base, block_start).store::<usize>(new_first_addr.as_usize());
     alloc_writer.set_and_flush(new_first_addr);
     after_move(new_first_obj, first_obj);
@@ -469,6 +533,9 @@ unsafe fn process_block_marks(
         let obj = ObjectReference::from_raw_address_unchecked(obj_addr);
         let (new_obj, next_to) = move_obj(obj);
         to = next_to;
+        if new_obj != obj && *first_moved == usize::MAX {
+            *first_moved = obj_addr.as_usize();
+        }
         alloc_writer.set_and_flush(new_obj.to_raw_address());
         after_move(new_obj, obj);
         bits &= bits - 1;
@@ -683,6 +750,7 @@ mod tests {
         let end = unsafe { Address::from_usize(HEAP_END) };
         let mut to = start;
         let mut moved_so_far: Vec<(usize, usize)> = Vec::new();
+        let mut first_moved = usize::MAX;
 
         let new_top = unsafe {
             compact_fast_impl(
@@ -691,6 +759,7 @@ mod tests {
                 offset_base,
                 start,
                 end,
+                &mut first_moved,
                 &mut |obj| {
                     let old_addr = obj.to_raw_address().as_usize();
                     let size = live_objects
@@ -743,6 +812,7 @@ mod tests {
 
         assert_eq!(new_top.as_usize(), sim_to);
         assert_eq!(moved_so_far, expected);
+        assert_eq!(first_moved, HEAP_START + 48);
 
         // Verify post-compaction `forward_fast` for every live object.
         for &(old_addr, new_addr) in &expected {
@@ -784,6 +854,7 @@ mod tests {
         let start = Address::ZERO;
         let end = unsafe { Address::from_usize(HEAP_BYTES) };
         let mut count = 0;
+        let mut first_moved = usize::MAX;
         let new_top = unsafe {
             compact_fast_impl(
                 mark_base,
@@ -791,6 +862,7 @@ mod tests {
                 offset_base,
                 start,
                 end,
+                &mut first_moved,
                 &mut |_| {
                     count += 1;
                     unreachable!("no live objects")
@@ -801,6 +873,71 @@ mod tests {
             )
         };
         assert_eq!(count, 0);
+        assert_eq!(first_moved, usize::MAX);
         assert_eq!(new_top, start);
+    }
+
+    #[test]
+    fn test_first_moved_addr_cases() {
+        const HEAP_START: usize = 0x1000;
+        const HEAP_BYTES: usize = 2048;
+        const HEAP_END: usize = HEAP_START + HEAP_BYTES;
+        let mut alloc_buf = vec![0u64; HEAP_END / BYTES_PER_BITMAP_WORD];
+        let mut offset_buf = vec![0usize; HEAP_END / Block::BYTES];
+        let alloc_base = Address::from_mut_ptr(alloc_buf.as_mut_ptr());
+        let offset_base = Address::from_mut_ptr(offset_buf.as_mut_ptr());
+        let start = unsafe { Address::from_usize(HEAP_START) };
+        let end = unsafe { Address::from_usize(HEAP_END) };
+
+        // Case 1: no objects move -> usize::MAX
+        let mut mark_buf = vec![0u64; HEAP_END / BYTES_PER_BITMAP_WORD];
+        let start_word = HEAP_START >> LOG_BYTES_PER_BITMAP_WORD;
+        mark_buf[start_word] = (1u64 << 0) | (1u64 << 4);
+        let mut to = start;
+        let mut first_moved = usize::MAX;
+        unsafe {
+            compact_fast_impl(
+                Address::from_ptr(mark_buf.as_ptr()),
+                alloc_base,
+                offset_base,
+                start,
+                end,
+                &mut first_moved,
+                &mut |_| {
+                    let new_obj = ObjectReference::from_raw_address_unchecked(to);
+                    to += 32usize;
+                    (new_obj, to)
+                },
+                &mut |_, _| {},
+            );
+        }
+        assert_eq!(first_moved, usize::MAX);
+
+        // Case 2: first object moves immediately (dead space at +0..+64)
+        mark_buf[start_word] = 1u64 << 8;
+        let mut to = start;
+        let mut first_moved = usize::MAX;
+        let mut observed_in_after_move = None;
+        unsafe {
+            let first_moved_ptr: *mut usize = &mut first_moved;
+            compact_fast_impl(
+                Address::from_ptr(mark_buf.as_ptr()),
+                alloc_base,
+                offset_base,
+                start,
+                end,
+                &mut *first_moved_ptr,
+                &mut |_| {
+                    let new_obj = ObjectReference::from_raw_address_unchecked(to);
+                    to += 32usize;
+                    (new_obj, to)
+                },
+                &mut |_, _| {
+                    observed_in_after_move = Some(*first_moved_ptr);
+                },
+            );
+        }
+        assert_eq!(first_moved, HEAP_START + 64);
+        assert_eq!(observed_in_after_move, Some(HEAP_START + 64));
     }
 }

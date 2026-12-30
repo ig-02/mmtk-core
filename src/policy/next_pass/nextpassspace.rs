@@ -427,20 +427,55 @@ impl<VM: VMBinding> NextPassSpace<VM> {
     }
 
     #[inline(always)]
+    pub(crate) fn fast_address_in_space(&self, addr: Address) -> bool {
+        addr.as_usize().wrapping_sub(self.common.start.as_usize()) < self.common.extent
+    }
+
+    #[inline(always)]
+    pub(crate) fn fast_in_space(&self, object: ObjectReference) -> bool {
+        self.fast_address_in_space(object.to_raw_address())
+    }
+
+    #[inline(always)]
     pub fn test_and_mark(object: ObjectReference) -> bool {
         let addr = object.to_raw_address();
         // Single-threaded STW GC: non-atomic mark check and set avoid lock-prefixed RMW.
+        #[cfg(all(target_pointer_width = "64", not(feature = "extreme_assertions")))]
+        unsafe {
+            let meta_addr =
+                forwarding::MARK_SPEC.get_absolute_offset() + (addr.as_usize() >> 6);
+            let mask = 1u8 << ((addr.as_usize() >> 3) & 7);
+            let byte = meta_addr.load::<u8>();
+            if (byte & mask) != 0 {
+                return false;
+            }
+            meta_addr.store::<u8>(byte | mask);
+            true
+        }
+        #[cfg(any(not(target_pointer_width = "64"), feature = "extreme_assertions"))]
         unsafe {
             if forwarding::MARK_SPEC.load::<u8>(addr) != 0 {
                 return false;
             }
             forwarding::MARK_SPEC.store::<u8>(addr, 1);
+            true
         }
-        true
     }
 
+    #[inline(always)]
     pub fn is_marked(object: ObjectReference) -> bool {
-        unsafe { forwarding::MARK_SPEC.load::<u8>(object.to_raw_address()) == 1 }
+        let addr = object.to_raw_address();
+        #[cfg(all(target_pointer_width = "64", not(feature = "extreme_assertions")))]
+        unsafe {
+            let meta_addr =
+                forwarding::MARK_SPEC.get_absolute_offset() + (addr.as_usize() >> 6);
+            let mask = 1u8 << ((addr.as_usize() >> 3) & 7);
+            (meta_addr.load::<u8>() & mask) != 0
+        }
+        #[cfg(any(not(target_pointer_width = "64"), feature = "extreme_assertions"))]
+        unsafe {
+            forwarding::MARK_SPEC.load::<u8>(addr) == 1
+        }
     }
 
     #[inline(always)]
@@ -518,6 +553,24 @@ impl<VM: VMBinding> NextPassSpace<VM> {
     ///    - Backward references (`o < old`) are resolved via `forward()`.
     /// 5. At the end of the compaction pass, all slots in `side_buffer` are batch-resolved via `forward()`.
     pub fn compact<const CAN_BMI2: bool>(&self, worker: &mut GCWorker<VM>, counters: &Counters) {
+        #[cfg(target_arch = "x86_64")]
+        if CAN_BMI2 {
+            unsafe {
+                self.compact_bmi2(worker, counters);
+            }
+            return;
+        }
+        self.compact_impl::<CAN_BMI2>(worker, counters);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "bmi2,popcnt")]
+    unsafe fn compact_bmi2(&self, worker: &mut GCWorker<VM>, counters: &Counters) {
+        self.compact_impl::<true>(worker, counters);
+    }
+
+    #[inline(always)]
+    fn compact_impl<const CAN_BMI2: bool>(&self, worker: &mut GCWorker<VM>, counters: &Counters) {
         #[cfg(feature = "vo_bit")]
         {
             let start = self.forwarding.first_address;
@@ -600,6 +653,9 @@ impl<VM: VMBinding> NextPassSpace<VM> {
         #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
         let mut local_live_dist = [0u64; NUM_DIST_BUCKETS];
 
+        let space_start = self.common.start.as_usize();
+        let space_extent = self.common.extent;
+        let far_dist_bytes = self.far_dist_bytes;
         let mut to = self.forwarding.first_address;
         #[cfg(feature = "compaction_phase_stats")]
         let main_phase = crate::util::statistics::phase_profiler::PhaseGuard::enter("compact_main");
@@ -632,7 +688,7 @@ impl<VM: VMBinding> NextPassSpace<VM> {
                 if new_obj != obj {
                     trace!("copy from {} to {}", obj, new_obj);
                     let end_of_new_object =
-                        VM::VMObjectModel::copy_to(obj, new_obj, Address::ZERO);
+                        VM::VMObjectModel::copy_to_known_size(obj, new_obj, copied_size, Address::ZERO);
                     debug_assert_eq!(end_of_new_object, new_addr + copied_size);
                 }
 
@@ -643,19 +699,19 @@ impl<VM: VMBinding> NextPassSpace<VM> {
                 (new_obj, to)
             },
             &mut |new_obj: ObjectReference, old: ObjectReference| {
-                assert!(
+                debug_assert!(
                     VM::VMScanning::support_slot_enqueuing(worker.tls, new_obj),
                     "NextPassSpace requires slot enqueuing support for pointer threading"
                 );
+                let old_addr = old.to_raw_address();
                 VM::VMScanning::scan_object(worker.tls, new_obj, &mut |s: VM::VMSlot| {
                     if let Some(o) = s.load() {
-                        if self.in_space(o) {
+                        let o_addr = o.to_raw_address();
+                        if o_addr.as_usize().wrapping_sub(space_start) < space_extent {
                             seen += 1;
-                            let o_addr = o.to_raw_address();
-                            let old_addr = old.to_raw_address();
                             if o_addr > old_addr {
                                 let dist = o_addr.as_usize() - old_addr.as_usize();
-                                if dist >= self.far_dist_bytes {
+                                if dist >= far_dist_bytes {
                                     if side_buf.try_push(s) {
                                         deferred += 1;
                                         trace!(
@@ -690,8 +746,19 @@ impl<VM: VMBinding> NextPassSpace<VM> {
                             } else if o_addr == old_addr {
                                 trace!("self-ref fixup {} -> {}", o, new_obj);
                                 s.store(new_obj);
-                            } else {
-                                let new_o = self.forward::<CAN_BMI2>(o, true);
+                            } else if o_addr >= self.forwarding.first_moved_addr() {
+                                let new_addr = unsafe {
+                                    self.forwarding.forward_unchecked::<CAN_BMI2>(o_addr)
+                                };
+                                let new_o = unsafe {
+                                    ObjectReference::from_raw_address_unchecked(new_addr)
+                                };
+                                #[cfg(feature = "vo_bit")]
+                                debug_assert!(
+                                    crate::util::metadata::vo_bit::is_vo_bit_set(new_o),
+                                    "{:x}: VO bit not set",
+                                    new_o
+                                );
                                 trace!("backward fixup {} -> {}", o, new_o);
                                 s.store(new_o);
                             }
@@ -743,6 +810,148 @@ impl<VM: VMBinding> NextPassSpace<VM> {
 
     #[cfg_attr(feature = "compaction_phase_stats", inline(never))]
     fn resolve_side_buffer<const CAN_BMI2: bool>(&self, slots: &[VM::VMSlot]) {
+        #[cfg(target_arch = "x86_64")]
+        if CAN_BMI2 {
+            unsafe {
+                self.resolve_side_buffer_bmi2(slots);
+            }
+            return;
+        }
+        self.resolve_side_buffer_impl::<CAN_BMI2>(slots);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "bmi2,popcnt")]
+    unsafe fn resolve_side_buffer_bmi2(&self, slots: &[VM::VMSlot]) {
+        self.resolve_side_buffer_impl::<true>(slots);
+    }
+
+    #[inline(always)]
+    fn resolve_side_buffer_impl<const CAN_BMI2: bool>(&self, slots: &[VM::VMSlot]) {
+        let first_moved_addr = self.forwarding.first_moved_addr();
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            not(feature = "extreme_assertions")
+        ))]
+        {
+            const PREFETCH_META_DIST: usize = 8;
+            if slots.len() > PREFETCH_META_DIST {
+                use core::mem::MaybeUninit;
+                let mut ring: [MaybeUninit<(VM::VMSlot, ObjectReference)>; PREFETCH_META_DIST] =
+                    unsafe { MaybeUninit::uninit().assume_init() };
+
+                // Warm up the 2-stage prefetch pipeline:
+                // stage 1 prefetches the slot cache line `PREFETCH_META_DIST` ahead,
+                // stage 2 loads `o` and prefetches `MARK_SPEC` + `OFFSET_VECTOR_SPEC`.
+                for i in 0..PREFETCH_META_DIST {
+                    let s = slots[i];
+                    let pf_idx = i + PREFETCH_META_DIST;
+                    if pf_idx < slots.len() {
+                        unsafe {
+                            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
+                                slots[pf_idx].as_address().to_ptr::<i8>(),
+                            );
+                        }
+                    }
+                    let loaded = s.load();
+                    debug_assert!(loaded.is_some(), "deferred slot {:x} is null", s.as_address());
+                    let o = unsafe { loaded.unwrap_unchecked() };
+                    let o_addr = o.to_raw_address();
+                    debug_assert!(
+                        self.fast_in_space(o),
+                        "deferred slot {:x} holds out-of-space ref {:x}",
+                        s.as_address(),
+                        o
+                    );
+                    if o_addr >= first_moved_addr {
+                        unsafe { forwarding::prefetch_forward_metadata(o_addr) };
+                    }
+                    ring[i].write((s, o));
+                }
+
+                for i in PREFETCH_META_DIST..slots.len() {
+                    let pf_idx = i + PREFETCH_META_DIST;
+                    if pf_idx < slots.len() {
+                        unsafe {
+                            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
+                                slots[pf_idx].as_address().to_ptr::<i8>(),
+                            );
+                        }
+                    }
+                    let slot_idx = i & (PREFETCH_META_DIST - 1);
+                    let (prev_s, prev_o) = unsafe { ring[slot_idx].assume_init() };
+
+                    let cur_s = slots[i];
+                    let loaded = cur_s.load();
+                    debug_assert!(
+                        loaded.is_some(),
+                        "deferred slot {:x} is null",
+                        cur_s.as_address()
+                    );
+                    let cur_o = unsafe { loaded.unwrap_unchecked() };
+                    let cur_addr = cur_o.to_raw_address();
+                    debug_assert!(
+                        self.fast_in_space(cur_o),
+                        "deferred slot {:x} holds out-of-space ref {:x}",
+                        cur_s.as_address(),
+                        cur_o
+                    );
+                    if cur_addr >= first_moved_addr {
+                        unsafe { forwarding::prefetch_forward_metadata(cur_addr) };
+                    }
+                    ring[slot_idx].write((cur_s, cur_o));
+
+                    let prev_addr = prev_o.to_raw_address();
+                    if prev_addr >= first_moved_addr {
+                        let new_addr =
+                            unsafe { self.forwarding.forward_unchecked::<CAN_BMI2>(prev_addr) };
+                        debug_assert!(
+                            !new_addr.is_zero(),
+                            "forwarded address is zero for {:x}",
+                            prev_o
+                        );
+                        let new_o =
+                            unsafe { ObjectReference::from_raw_address_unchecked(new_addr) };
+                        #[cfg(feature = "vo_bit")]
+                        debug_assert!(
+                            crate::util::metadata::vo_bit::is_vo_bit_set(new_o),
+                            "{:x}: VO bit not set",
+                            new_o
+                        );
+                        trace!("far-deferred fixup {} : {} -> {}", prev_s.as_address(), prev_o, new_o);
+                        prev_s.store(new_o);
+                    }
+                }
+
+                for i in (slots.len() - PREFETCH_META_DIST)..slots.len() {
+                    let (prev_s, prev_o) =
+                        unsafe { ring[i & (PREFETCH_META_DIST - 1)].assume_init() };
+                    let prev_addr = prev_o.to_raw_address();
+                    if prev_addr >= first_moved_addr {
+                        let new_addr =
+                            unsafe { self.forwarding.forward_unchecked::<CAN_BMI2>(prev_addr) };
+                        debug_assert!(
+                            !new_addr.is_zero(),
+                            "forwarded address is zero for {:x}",
+                            prev_o
+                        );
+                        let new_o =
+                            unsafe { ObjectReference::from_raw_address_unchecked(new_addr) };
+                        #[cfg(feature = "vo_bit")]
+                        debug_assert!(
+                            crate::util::metadata::vo_bit::is_vo_bit_set(new_o),
+                            "{:x}: VO bit not set",
+                            new_o
+                        );
+                        trace!("far-deferred fixup {} : {} -> {}", prev_s.as_address(), prev_o, new_o);
+                        prev_s.store(new_o);
+                    }
+                }
+                return;
+            }
+        }
+
         for &s in slots {
             // SAFETY: Only non-null in-space forward-reference slots are pushed into `side_buffer`,
             // and because deferred slots are neither threaded nor overwritten before this pass,
@@ -751,33 +960,69 @@ impl<VM: VMBinding> NextPassSpace<VM> {
             let loaded = s.load();
             debug_assert!(loaded.is_some(), "deferred slot {:x} is null", s.as_address());
             let o = unsafe { loaded.unwrap_unchecked() };
+            let o_addr = o.to_raw_address();
             debug_assert!(
-                self.in_space(o),
+                self.fast_in_space(o),
                 "deferred slot {:x} holds out-of-space ref {:x}",
                 s.as_address(),
                 o
             );
-            let new_addr = self.forwarding.forward::<CAN_BMI2>(o.to_raw_address());
-            debug_assert!(!new_addr.is_zero(), "forwarded address is zero for {:x}", o);
-            let new_o = unsafe { ObjectReference::from_raw_address_unchecked(new_addr) };
-            #[cfg(feature = "vo_bit")]
-            debug_assert!(
-                crate::util::metadata::vo_bit::is_vo_bit_set(new_o),
-                "{:x}: VO bit not set",
-                new_o
-            );
-            trace!("far-deferred fixup {} : {} -> {}", s.as_address(), o, new_o);
-            s.store(new_o);
+            if o_addr >= first_moved_addr {
+                let new_addr = unsafe { self.forwarding.forward_unchecked::<CAN_BMI2>(o_addr) };
+                debug_assert!(!new_addr.is_zero(), "forwarded address is zero for {:x}", o);
+                let new_o = unsafe { ObjectReference::from_raw_address_unchecked(new_addr) };
+                #[cfg(feature = "vo_bit")]
+                debug_assert!(
+                    crate::util::metadata::vo_bit::is_vo_bit_set(new_o),
+                    "{:x}: VO bit not set",
+                    new_o
+                );
+                trace!("far-deferred fixup {} : {} -> {}", s.as_address(), o, new_o);
+                s.store(new_o);
+            }
         }
     }
 
     fn update_slots<const CAN_BMI2: bool>(&self, slots: &[VM::VMSlot]) {
+        #[cfg(target_arch = "x86_64")]
+        if CAN_BMI2 {
+            unsafe {
+                self.update_slots_bmi2(slots);
+            }
+            return;
+        }
+        self.update_slots_impl::<CAN_BMI2>(slots);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "bmi2,popcnt")]
+    unsafe fn update_slots_bmi2(&self, slots: &[VM::VMSlot]) {
+        self.update_slots_impl::<true>(slots);
+    }
+
+    #[inline(always)]
+    fn update_slots_impl<const CAN_BMI2: bool>(&self, slots: &[VM::VMSlot]) {
         #[cfg(feature = "compaction_phase_stats")]
         let _phase = crate::util::statistics::phase_profiler::PhaseGuard::enter("update_slots");
+        let space_start = self.common.start.as_usize();
+        let space_extent = self.common.extent;
+        let first_moved_addr = self.forwarding.first_moved_addr();
         for s in slots {
             if let Some(o) = s.load() {
-                if self.in_space(o) {
-                    let new_o = self.forward::<CAN_BMI2>(o, true);
+                let o_addr = o.to_raw_address();
+                if o_addr.as_usize().wrapping_sub(space_start) < space_extent
+                    && o_addr >= first_moved_addr
+                {
+                    let new_addr =
+                        unsafe { self.forwarding.forward_unchecked::<CAN_BMI2>(o_addr) };
+                    let new_o =
+                        unsafe { ObjectReference::from_raw_address_unchecked(new_addr) };
+                    #[cfg(feature = "vo_bit")]
+                    debug_assert!(
+                        crate::util::metadata::vo_bit::is_vo_bit_set(new_o),
+                        "{:x}: VO bit not set",
+                        new_o
+                    );
                     trace!("forwarding remset {} -> {}", o, new_o);
                     s.store(new_o);
                 }

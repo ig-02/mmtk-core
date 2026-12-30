@@ -1,7 +1,6 @@
 use super::global::NewPass;
 use crate::plan::compressor::process_edges::{PlanProcessEdgesRemset, RemsetCondition};
 use crate::policy::new_pass::{TRACE_KIND_FORWARD, TRACE_KIND_MARK};
-use crate::policy::space::Space;
 use crate::scheduler::gc_work::*;
 use crate::util::ObjectReference;
 use crate::vm::slot::Slot;
@@ -15,13 +14,13 @@ pub struct NewPassCondition<VM: VMBinding> {
 
 impl<VM: VMBinding> RemsetCondition<NewPass<VM>, VM> for NewPassCondition<VM> {
     fn relevant(plan: &NewPass<VM>, source: VM::VMSlot, target: ObjectReference) -> bool {
-        !plan.new_pass_space.address_in_space(source.as_address())
-            && plan.new_pass_space.in_space(target)
+        !plan.new_pass_space.fast_address_in_space(source.as_address())
+            && plan.new_pass_space.fast_in_space(target)
     }
 
     fn in_gc_space(plan: &NewPass<VM>, source: VM::VMSlot, target: ObjectReference) -> bool {
-        plan.new_pass_space.address_in_space(source.as_address())
-            && plan.new_pass_space.in_space(target)
+        plan.new_pass_space.fast_address_in_space(source.as_address())
+            && plan.new_pass_space.fast_in_space(target)
     }
 }
 

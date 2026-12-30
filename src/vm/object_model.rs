@@ -379,6 +379,18 @@ pub trait ObjectModel<VM: VMBinding> {
     /// * `region: The start of the region that was reserved for this object.
     fn copy_to(from: ObjectReference, to: ObjectReference, region: Address) -> Address;
 
+    /// Copy an object whose byte size is already known to the destination `to`.
+    /// Avoids recomputing object size inside `copy_to`.
+    #[inline(always)]
+    fn copy_to_known_size(
+        from: ObjectReference,
+        to: ObjectReference,
+        _size: usize,
+        region: Address,
+    ) -> Address {
+        Self::copy_to(from, to, region)
+    }
+
     /// Return the reference that an object will be referred to after it is copied
     /// to the specified region. Used in delayed-copy collectors such as compacting
     /// collectors.

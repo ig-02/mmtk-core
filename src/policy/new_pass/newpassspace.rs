@@ -284,20 +284,55 @@ impl<VM: VMBinding> NewPassSpace<VM> {
     }
 
     #[inline(always)]
+    pub(crate) fn fast_address_in_space(&self, addr: Address) -> bool {
+        addr.as_usize().wrapping_sub(self.common.start.as_usize()) < self.common.extent
+    }
+
+    #[inline(always)]
+    pub(crate) fn fast_in_space(&self, object: ObjectReference) -> bool {
+        self.fast_address_in_space(object.to_raw_address())
+    }
+
+    #[inline(always)]
     pub fn test_and_mark(object: ObjectReference) -> bool {
         let addr = object.to_raw_address();
         // Single-threaded STW GC: non-atomic mark check and set avoid lock-prefixed RMW.
+        #[cfg(all(target_pointer_width = "64", not(feature = "extreme_assertions")))]
+        unsafe {
+            let meta_addr =
+                forwarding::MARK_SPEC.get_absolute_offset() + (addr.as_usize() >> 6);
+            let mask = 1u8 << ((addr.as_usize() >> 3) & 7);
+            let byte = meta_addr.load::<u8>();
+            if (byte & mask) != 0 {
+                return false;
+            }
+            meta_addr.store::<u8>(byte | mask);
+            true
+        }
+        #[cfg(any(not(target_pointer_width = "64"), feature = "extreme_assertions"))]
         unsafe {
             if forwarding::MARK_SPEC.load::<u8>(addr) != 0 {
                 return false;
             }
             forwarding::MARK_SPEC.store::<u8>(addr, 1);
+            true
         }
-        true
     }
 
+    #[inline(always)]
     pub fn is_marked(object: ObjectReference) -> bool {
-        unsafe { forwarding::MARK_SPEC.load::<u8>(object.to_raw_address()) == 1 }
+        let addr = object.to_raw_address();
+        #[cfg(all(target_pointer_width = "64", not(feature = "extreme_assertions")))]
+        unsafe {
+            let meta_addr =
+                forwarding::MARK_SPEC.get_absolute_offset() + (addr.as_usize() >> 6);
+            let mask = 1u8 << ((addr.as_usize() >> 3) & 7);
+            (meta_addr.load::<u8>() & mask) != 0
+        }
+        #[cfg(any(not(target_pointer_width = "64"), feature = "extreme_assertions"))]
+        unsafe {
+            forwarding::MARK_SPEC.load::<u8>(addr) == 1
+        }
     }
 
     #[inline(always)]
@@ -368,6 +403,24 @@ impl<VM: VMBinding> NewPassSpace<VM> {
     /// 4. Scan `new_obj`'s slots: thread forward references (`o > old`), directly update
     ///    self-references (`o == old`), and resolve backward references (`o < old`) via `forward()`.
     pub fn compact<const CAN_BMI2: bool>(&self, worker: &mut GCWorker<VM>, counters: &Counters) {
+        #[cfg(target_arch = "x86_64")]
+        if CAN_BMI2 {
+            unsafe {
+                self.compact_bmi2(worker, counters);
+            }
+            return;
+        }
+        self.compact_impl::<CAN_BMI2>(worker, counters);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "bmi2,popcnt")]
+    unsafe fn compact_bmi2(&self, worker: &mut GCWorker<VM>, counters: &Counters) {
+        self.compact_impl::<true>(worker, counters);
+    }
+
+    #[inline(always)]
+    fn compact_impl<const CAN_BMI2: bool>(&self, worker: &mut GCWorker<VM>, counters: &Counters) {
         #[cfg(feature = "compaction_phase_stats")]
         let _phase = crate::util::statistics::phase_profiler::PhaseGuard::enter("compact");
         #[cfg(feature = "gc_cache_snapshot")]
@@ -445,6 +498,8 @@ impl<VM: VMBinding> NewPassSpace<VM> {
         #[cfg(any(feature = "newpass_distances", feature = "oldpass_distances"))]
         let mut local_live_dist = [0u64; NUM_DIST_BUCKETS];
 
+        let space_start = self.common.start.as_usize();
+        let space_extent = self.common.extent;
         let mut to = self.forwarding.first_address;
         let new_top = self.forwarding.compact(
             &self.pr,
@@ -475,7 +530,7 @@ impl<VM: VMBinding> NewPassSpace<VM> {
                 if new_obj != obj {
                     trace!("copy from {} to {}", obj, new_obj);
                     let end_of_new_object =
-                        VM::VMObjectModel::copy_to(obj, new_obj, Address::ZERO);
+                        VM::VMObjectModel::copy_to_known_size(obj, new_obj, copied_size, Address::ZERO);
                     debug_assert_eq!(end_of_new_object, new_addr + copied_size);
                 }
 
@@ -486,16 +541,16 @@ impl<VM: VMBinding> NewPassSpace<VM> {
                 (new_obj, to)
             },
             &mut |new_obj: ObjectReference, old: ObjectReference| {
-                assert!(
+                debug_assert!(
                     VM::VMScanning::support_slot_enqueuing(worker.tls, new_obj),
                     "NewPassSpace requires slot enqueuing support for pointer threading"
                 );
+                let old_addr = old.to_raw_address();
                 VM::VMScanning::scan_object(worker.tls, new_obj, &mut |s: VM::VMSlot| {
                     if let Some(o) = s.load() {
-                        if self.in_space(o) {
+                        let o_addr = o.to_raw_address();
+                        if o_addr.as_usize().wrapping_sub(space_start) < space_extent {
                             seen += 1;
-                            let o_addr = o.to_raw_address();
-                            let old_addr = old.to_raw_address();
                             if o_addr > old_addr {
                                 threaded += 1;
                                 #[cfg(any(
@@ -519,8 +574,19 @@ impl<VM: VMBinding> NewPassSpace<VM> {
                             } else if o_addr == old_addr {
                                 trace!("self-ref fixup {} -> {}", o, new_obj);
                                 s.store(new_obj);
-                            } else {
-                                let new_o = self.forward::<CAN_BMI2>(o, true);
+                            } else if o_addr >= self.forwarding.first_moved_addr() {
+                                let new_addr = unsafe {
+                                    self.forwarding.forward_unchecked::<CAN_BMI2>(o_addr)
+                                };
+                                let new_o = unsafe {
+                                    ObjectReference::from_raw_address_unchecked(new_addr)
+                                };
+                                #[cfg(feature = "vo_bit")]
+                                debug_assert!(
+                                    crate::util::metadata::vo_bit::is_vo_bit_set(new_o),
+                                    "{:x}: VO bit not set",
+                                    new_o
+                                );
                                 trace!("backward fixup {} -> {}", o, new_o);
                                 s.store(new_o);
                             }
@@ -550,12 +616,45 @@ impl<VM: VMBinding> NewPassSpace<VM> {
     }
 
     fn update_slots<const CAN_BMI2: bool>(&self, slots: &[VM::VMSlot]) {
+        #[cfg(target_arch = "x86_64")]
+        if CAN_BMI2 {
+            unsafe {
+                self.update_slots_bmi2(slots);
+            }
+            return;
+        }
+        self.update_slots_impl::<CAN_BMI2>(slots);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "bmi2,popcnt")]
+    unsafe fn update_slots_bmi2(&self, slots: &[VM::VMSlot]) {
+        self.update_slots_impl::<true>(slots);
+    }
+
+    #[inline(always)]
+    fn update_slots_impl<const CAN_BMI2: bool>(&self, slots: &[VM::VMSlot]) {
         #[cfg(feature = "compaction_phase_stats")]
         let _phase = crate::util::statistics::phase_profiler::PhaseGuard::enter("update_slots");
+        let space_start = self.common.start.as_usize();
+        let space_extent = self.common.extent;
+        let first_moved_addr = self.forwarding.first_moved_addr();
         for s in slots {
             if let Some(o) = s.load() {
-                if self.in_space(o) {
-                    let new_o = self.forward::<CAN_BMI2>(o, true);
+                let o_addr = o.to_raw_address();
+                if o_addr.as_usize().wrapping_sub(space_start) < space_extent
+                    && o_addr >= first_moved_addr
+                {
+                    let new_addr =
+                        unsafe { self.forwarding.forward_unchecked::<CAN_BMI2>(o_addr) };
+                    let new_o =
+                        unsafe { ObjectReference::from_raw_address_unchecked(new_addr) };
+                    #[cfg(feature = "vo_bit")]
+                    debug_assert!(
+                        crate::util::metadata::vo_bit::is_vo_bit_set(new_o),
+                        "{:x}: VO bit not set",
+                        new_o
+                    );
                     trace!("forwarding remset {} -> {}", o, new_o);
                     s.store(new_o);
                 }
